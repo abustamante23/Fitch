@@ -1,1 +1,40 @@
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+from .db import SessionLocal
+from .models import ClothingItem
+from .schemas import ClothingItemCreate, ClothingItemRead
+from typing import List, Optional
 
+router = APIRouter(prefix = "/items", tags = ["items"])
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+@router.post("", response_model = ClothingItemRead)
+def create_item(payload: ClothingItemCreate, db: Session = Depends(get_db)):
+    item = ClothingItem(**payload.model_dump())
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return item
+
+@router.get("", response_model = List[ClothingItemRead])
+def list_items(status: Optional[str] = None, db: Session = Depends(get_db)):
+    query = db.query(ClothingItem)
+    if status:
+        query = query.filter(ClothingItem.status == status)
+    return query.all()
+
+@routert.post("/{item_id}/clean", response_model = ClothingItemRead)
+def mark_clean(item_id: int, db: Session = Depends(get_db)):
+    item = db.query(ClothingItem).filter(ClothingItem.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code = 404, detail = "Item not found")
+    item.status = "CLEAN"
+    db.commit()
+    db.refresh(item)
+    return item

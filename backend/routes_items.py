@@ -29,7 +29,7 @@ def list_items(status: Optional[str] = None, db: Session = Depends(get_db)):
         query = query.filter(ClothingItem.status == status)
     return query.all()
 
-@routert.post("/{item_id}/clean", response_model = ClothingItemRead)
+@router.post("/{item_id}/clean", response_model = ClothingItemRead)
 def mark_clean(item_id: int, db: Session = Depends(get_db)):
     item = db.query(ClothingItem).filter(ClothingItem.id == item_id).first()
     if not item:
@@ -38,3 +38,19 @@ def mark_clean(item_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(item)
     return item
+
+@router.post("/{item_id}/dirty", response_model = ClothingItemRead)
+def mark_dirty(item_id: int, db: Session = Depends(get_db)):
+    item = db.query(ClothingItem).filter(ClothingItem.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code = 404, detail = "Item not found")
+    item.status = "DIRTY"
+    db.commit()
+    db.refresh(item)
+    return item
+
+@router.post("/laundry/reset")
+def laundry_reset(db: Session = Depends(get_db)):
+    db.query(ClothingItem).update({ClothingItem.status: "CLEAN"})
+    db.commit()
+    return {"message": "All items set to CLEAN"}

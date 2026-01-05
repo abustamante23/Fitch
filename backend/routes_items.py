@@ -4,6 +4,7 @@ from .db import SessionLocal
 from .models import ClothingItem
 from .schemas import ClothingItemCreate, ClothingItemRead
 from typing import List, Optional
+from .outfit_engine import generate_outfits
 
 router = APIRouter(prefix = "/items", tags = ["items"])
 
@@ -54,3 +55,9 @@ def laundry_reset(db: Session = Depends(get_db)):
     db.query(ClothingItem).update({ClothingItem.status: "CLEAN"})
     db.commit()
     return {"message": "All items set to CLEAN"}
+
+@router.get("/outfits")
+def get_outfits():
+    db = SessionLocal()
+    items = db.query(ClothingItem).all()
+    return generate_outfits(items)

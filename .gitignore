@@ -4,6 +4,8 @@ __pycache__/
 *.pyo
 *.pyd
 .env
+.env.*
+!.env.example
 .venv/
 venv/
 env/
@@ -14,3 +16,5 @@ env/
 
 # Database
 *.db
+*.sqlite
+*.sqlite3

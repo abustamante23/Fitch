@@ -26,6 +26,7 @@ Copy-Item .env.example .env
 ```
 
 The backend loads `.env` from the repository root automatically. If `DATABASE_URL` is already set by your OS or hosting platform, that value takes precedence over `.env`.
+Set your local PostgreSQL password manually in `.env` and do not commit secrets.
 
 ### 3) Local development database (SQLite)
 
@@ -42,7 +43,7 @@ This keeps local development simple and compatible with the existing app behavio
 To use PostgreSQL, set `DATABASE_URL` to a Psycopg 3 SQLAlchemy URL, for example:
 
 ```env
-DATABASE_URL=postgresql+psycopg://wardrobe_user:YOUR_PASSWORD@localhost:5432/digital_wardrobe
+DATABASE_URL=postgresql+psycopg://wardrobe_user:REPLACE_WITH_PASSWORD@localhost:5433/fitch
 ```
 
 Before starting the backend, PostgreSQL must already be running, and both the target database and application user must already exist.

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/navigation_wardrobe"
+        android:icon="@android:drawable/ic_menu_sort_by_size"
+        android:title="@string/wardrobe" />
+
+    <item
+        android:id="@+id/navigation_generate"
+        android:icon="@android:drawable/ic_input_add"
+        android:title="@string/generate" />
+
+    <item
+        android:id="@+id/navigation_outfits"
+        android:icon="@android:drawable/ic_menu_agenda"
+        android:title="@string/outfits" />
+</menu>

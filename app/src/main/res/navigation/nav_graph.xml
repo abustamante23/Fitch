@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<navigation xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/nav_graph"
+    app:startDestination="@id/navigation_wardrobe">
+
+    <fragment
+        android:id="@+id/navigation_wardrobe"
+        android:name="com.example.fitch.FragWardrobe"
+        android:label="Wardrobe" />
+
+    <fragment
+        android:id="@+id/navigation_generate"
+        android:name="com.example.fitch.FragGenerate"
+        android:label="Generate" />
+
+    <fragment
+        android:id="@+id/navigation_outfits"
+        android:name="com.example.fitch.FragOutfits"
+        android:label="Outfits" />
+
+    <fragment
+        android:id="@+id/navigation_add_item"
+        android:name="com.example.fitch.FragAddItem"
+        android:label="Add Item" />
+
+</navigation>

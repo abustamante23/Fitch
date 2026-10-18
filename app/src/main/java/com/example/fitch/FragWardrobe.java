@@ -5,6 +5,7 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.SearchView;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -133,15 +134,30 @@ public class FragWardrobe extends Fragment {
             @Override
             public void onResponse(Call<List<ClothingItem>> call, Response<List<ClothingItem>> response) {
                 if (response.isSuccessful() && response.body() != null) {
-                    entireList.clear();
-                    entireList.addAll(response.body());
-                    filterClothes(); // Re-apply filters and update RecyclerView
+                    if (isAdded() && getActivity() != null) {
+                        requireActivity().runOnUiThread(() -> {
+                            entireList.clear();
+                            entireList.addAll(response.body());
+                            filterClothes(); // Re-apply filters and update RecyclerView
+                        });
+                    }
+                } else {
+                    if (isAdded() && getActivity() != null) {
+                        requireActivity().runOnUiThread(() -> {
+                            Toast.makeText(getContext(), "Failed to load wardrobe: " + response.code(), Toast.LENGTH_SHORT).show();
+                        });
+                    }
                 }
             }
 
             @Override
             public void onFailure(Call<List<ClothingItem>> call, Throwable t) {
                 t.printStackTrace();
+                if (isAdded() && getActivity() != null) {
+                    requireActivity().runOnUiThread(() -> {
+                        Toast.makeText(getContext(), "Network error: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                    });
+                }
             }
         });
     }

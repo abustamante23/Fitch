@@ -20,3 +20,7 @@ class ClothingItem(Base):
     last_worn_at = Column(DateTime, nullable = True)
 
     created_at = Column(DateTime, default = datetime.datetime.utcnow)
+
+    @property
+    def color_hex(self):
+        return self.primary_color

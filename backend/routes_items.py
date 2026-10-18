@@ -23,6 +23,19 @@ def create_item(payload: ClothingItemCreate, db: Session = Depends(get_db)):
     db.refresh(item)
     return item
 
+@router.put("/{item_id}", response_model=ClothingItemRead)
+def update_item(item_id: int, payload: ClothingItemCreate, db: Session = Depends(get_db)):
+    item = db.query(ClothingItem).filter(ClothingItem.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    
+    for key, value in payload.model_dump().items():
+        setattr(item, key, value)
+        
+    db.commit()
+    db.refresh(item)
+    return item
+
 @router.get("", response_model = List[ClothingItemRead])
 def list_items(status: Optional[str] = None, db: Session = Depends(get_db)):
     query = db.query(ClothingItem)
@@ -55,6 +68,16 @@ def laundry_reset(db: Session = Depends(get_db)):
     db.query(ClothingItem).update({ClothingItem.status: "CLEAN"})
     db.commit()
     return {"message": "All items set to CLEAN"}
+
+@router.delete("/{item_id}")
+def delete_item(item_id: int, db: Session = Depends(get_db)):
+    item = db.query(ClothingItem).filter(ClothingItem.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    
+    db.delete(item)
+    db.commit()
+    return {"message": "Item deleted successfully"}
 
 @router.get("/outfits")
 def get_outfits():

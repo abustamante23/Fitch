@@ -4,3 +4,7 @@ sqlalchemy
 pydantic
 python-dotenv
 psycopg[binary]
+argon2-cffi
+PyJWT
+email-validator
+alembic

@@ -1,14 +1,14 @@
 from fastapi import FastAPI
-from .db import Base, engine
+from .routes_auth import router as auth_router
 from .routes_items import router as items_router
-from .outfit_engine import generate_outfits
-from .models import ClothingItem
-from .db import SessionLocal
+from .routes_outfits import router as outfits_router
 
-# Create tables on startup
-Base.metadata.create_all(bind = engine)
-app = FastAPI(title = "Fitch")
+app = FastAPI(title="Digital Wardrobe")
+
+app.include_router(auth_router)
 app.include_router(items_router)
+app.include_router(outfits_router)
+
 
 @app.get("/health")
 def health():

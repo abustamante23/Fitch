@@ -1,6 +1,7 @@
 package com.example.fitch;
 
 import android.os.Bundle;
+import android.view.View;
 
 import androidx.activity.EdgeToEdge;
 import androidx.appcompat.app.AppCompatActivity;
@@ -20,6 +21,9 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
         setContentView(R.layout.activity_main);
+        
+        AuthManager.init(this);
+
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main), (v, insets) -> {
             Insets systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
             v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom);
@@ -35,6 +39,14 @@ public class MainActivity extends AppCompatActivity {
 
             if (navController != null) {
                 NavigationUI.setupWithNavController(bottomNav, navController);
+
+                navController.addOnDestinationChangedListener((controller, destination, arguments) -> {
+                    if (destination.getId() == R.id.navigation_login || destination.getId() == R.id.navigation_register) {
+                        bottomNav.setVisibility(View.GONE);
+                    } else {
+                        bottomNav.setVisibility(View.VISIBLE);
+                    }
+                });
             }
         }
     }

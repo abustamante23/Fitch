@@ -1,9 +1,11 @@
 package com.example.fitch;
 
+import android.app.AlertDialog;
 import android.os.Bundle;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.Button;
 import android.widget.SearchView;
 import android.widget.Toast;
 
@@ -65,7 +67,7 @@ public class FragWardrobe extends Fragment {
             @Override
             public void onDeleteClick(ClothingItem item) {
                 // Show "Are you sure?" confirmation dialog
-                new android.app.AlertDialog.Builder(requireContext())
+                new AlertDialog.Builder(requireContext())
                         .setTitle("Delete Item")
                         .setMessage("Are you sure you want to delete " + item.getItemName() + "?")
                         .setPositiveButton("Delete", (dialog, which) -> {
@@ -80,6 +82,12 @@ public class FragWardrobe extends Fragment {
         FloatingActionButton addItem = view.findViewById(R.id.addItem);
         addItem.setOnClickListener(v -> {
             Navigation.findNavController(v).navigate(R.id.navigation_add_item);
+        });
+
+        Button btnLogout = view.findViewById(R.id.btnLogout);
+        btnLogout.setOnClickListener(v -> {
+            AuthManager.clearToken(getContext());
+            Navigation.findNavController(v).navigate(R.id.navigation_login);
         });
 
         // Fetch data from backend on startup
@@ -128,7 +136,7 @@ public class FragWardrobe extends Fragment {
     }
 
     private void fetchWardrobeItemsFromBackend() {
-        ApiService apiService = ApiClient.getClient().create(ApiService.class);
+        ApiService apiService = ApiClient.getClient(getContext()).create(ApiService.class);
 
         apiService.getItems(null).enqueue(new Callback<List<ClothingItem>>() {
             @Override
@@ -144,7 +152,14 @@ public class FragWardrobe extends Fragment {
                 } else {
                     if (isAdded() && getActivity() != null) {
                         requireActivity().runOnUiThread(() -> {
-                            Toast.makeText(getContext(), "Failed to load wardrobe: " + response.code(), Toast.LENGTH_SHORT).show();
+                            if (response.code() == 401) {
+                                AuthManager.clearToken(getContext());
+                                if (getView() != null) {
+                                    Navigation.findNavController(getView()).navigate(R.id.navigation_login);
+                                }
+                            } else {
+                                Toast.makeText(getContext(), "Failed to load wardrobe: " + response.code(), Toast.LENGTH_SHORT).show();
+                            }
                         });
                     }
                 }
@@ -163,21 +178,21 @@ public class FragWardrobe extends Fragment {
     }
 
     private void deleteItemFromBackend(int itemId) {
-        ApiService apiService = ApiClient.getClient().create(ApiService.class);
+        ApiService apiService = ApiClient.getClient(getContext()).create(ApiService.class);
         apiService.deleteItem(itemId).enqueue(new Callback<Void>() {
             @Override
             public void onResponse(Call<Void> call, Response<Void> response) {
                 if (response.isSuccessful()) {
-                    android.widget.Toast.makeText(getContext(), "Item deleted", android.widget.Toast.LENGTH_SHORT).show();
+                    Toast.makeText(getContext(), "Item deleted", Toast.LENGTH_SHORT).show();
                     fetchWardrobeItemsFromBackend(); // Refresh list
                 } else {
-                    android.widget.Toast.makeText(getContext(), "Failed to delete item", android.widget.Toast.LENGTH_SHORT).show();
+                    Toast.makeText(getContext(), "Failed to delete item", Toast.LENGTH_SHORT).show();
                 }
             }
 
             @Override
             public void onFailure(Call<Void> call, Throwable t) {
-                android.widget.Toast.makeText(getContext(), "Network error: " + t.getMessage(), android.widget.Toast.LENGTH_SHORT).show();
+                Toast.makeText(getContext(), "Network error: " + t.getMessage(), Toast.LENGTH_SHORT).show();
             }
         });
     }

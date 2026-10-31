@@ -10,6 +10,7 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
+import androidx.navigation.Navigation;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
@@ -59,7 +60,7 @@ public class FragOutfits extends Fragment {
     }
 
     private void fetchData() {
-        ApiService apiService = ApiClient.getClient().create(ApiService.class);
+        ApiService apiService = ApiClient.getClient(getContext()).create(ApiService.class);
 
         // First fetch all items to build map for item names/details
         apiService.getItems(null).enqueue(new Callback<List<ClothingItem>>() {
@@ -98,7 +99,14 @@ public class FragOutfits extends Fragment {
                 } else {
                     if (isAdded() && getActivity() != null) {
                         requireActivity().runOnUiThread(() -> {
-                            Toast.makeText(getContext(), "Failed to load outfits: " + response.code(), Toast.LENGTH_SHORT).show();
+                            if (response.code() == 401) {
+                                AuthManager.clearToken(getContext());
+                                if (getView() != null) {
+                                    Navigation.findNavController(getView()).navigate(R.id.navigation_login);
+                                }
+                            } else {
+                                Toast.makeText(getContext(), "Failed to load outfits: " + response.code(), Toast.LENGTH_SHORT).show();
+                            }
                         });
                     }
                 }
@@ -116,7 +124,7 @@ public class FragOutfits extends Fragment {
     }
 
     private void deleteOutfitFromBackend(int outfitId) {
-        ApiService apiService = ApiClient.getClient().create(ApiService.class);
+        ApiService apiService = ApiClient.getClient(getContext()).create(ApiService.class);
         apiService.deleteOutfit(outfitId).enqueue(new Callback<Void>() {
             @Override
             public void onResponse(@NonNull Call<Void> call, @NonNull Response<Void> response) {

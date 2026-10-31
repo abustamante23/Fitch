@@ -295,7 +295,7 @@ public class FragAddItem extends Fragment {
             ClothingItem item = new ClothingItem(name, category, primary_color, pattern, formality, warmth, waterproof);
             item.setImageUri(imagePath);
 
-            ApiService apiService = ApiClient.getClient().create(ApiService.class);
+            ApiService apiService = ApiClient.getClient(getContext()).create(ApiService.class);
 
             if (editingItemId != -1) {
                 // --- EDIT MODE (PUT) ---

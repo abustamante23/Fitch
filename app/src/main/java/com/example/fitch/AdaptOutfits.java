@@ -7,7 +7,11 @@ import android.widget.ImageView;
 import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.RecyclerView;
+
+import java.text.SimpleDateFormat;
+import java.util.Calendar;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 public class AdaptOutfits extends RecyclerView.Adapter<AdaptOutfits.ViewHolder> {
@@ -43,7 +47,27 @@ public class AdaptOutfits extends RecyclerView.Adapter<AdaptOutfits.ViewHolder> 
     public void onBindViewHolder(@NonNull ViewHolder holder, int position) {
         OutfitRead outfit = outfitList.get(position);
         holder.tvOutfitName.setText(outfit.getOutfitName());
-        holder.tvOutfitDate.setText("Created: " + (outfit.getCreatedAt() != null ? outfit.getCreatedAt() : ""));
+        
+        String dateStr = outfit.getCreatedAt();
+        if (dateStr != null && !dateStr.isEmpty()) {
+            try {
+                if (dateStr.contains("T")) {
+                    String[] parts = dateStr.split("T")[0].split("-");
+                    if (parts.length == 3) {
+                        int year = Integer.parseInt(parts[0]);
+                        int month = Integer.parseInt(parts[1]);
+                        int day = Integer.parseInt(parts[2]);
+                        SimpleDateFormat sdf = new SimpleDateFormat("MMM dd, yyyy", Locale.getDefault());
+                        Calendar cal = Calendar.getInstance();
+                        cal.set(year, month - 1, day);
+                        dateStr = sdf.format(cal.getTime());
+                    }
+                }
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        }
+        holder.tvOutfitDate.setText("Created: " + dateStr);
 
         StringBuilder itemsDesc = new StringBuilder("Items: ");
         List<Integer> itemIds = outfit.getItemIds();

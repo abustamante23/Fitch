@@ -25,6 +25,11 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
+import android.content.pm.PackageManager;
+import android.Manifest;
+
+import androidx.core.content.FileProvider;
 import androidx.fragment.app.Fragment;
 import androidx.navigation.Navigation;
 
@@ -41,6 +46,7 @@ public class FragAddItem extends Fragment {
     private TextView imageError;
     private ActivityResultLauncher<Intent> cameraLauncher;
     private ActivityResultLauncher<Intent> galleryLauncher;
+    private ActivityResultLauncher<String> requestPermissionLauncher;
     private Bitmap capturedBitmap = null;
 
     private Spinner userCategory;
@@ -51,7 +57,9 @@ public class FragAddItem extends Fragment {
     private TextView warmthLabel;
     private CheckBox cbWaterproof;
 
+
     private int editingItemId = -1; // -1 means creating new, otherwise editing this ID
+    private Uri photoUri = null;
 
     @Nullable
     @Override
@@ -92,8 +100,14 @@ public class FragAddItem extends Fragment {
                 int val = progress + 1;
                 formalityLabel.setText("Formality (1-10): " + val);
             }
-            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+            }
         });
 
         // Warmth Seekbar Listener (1-10)
@@ -103,8 +117,14 @@ public class FragAddItem extends Fragment {
                 int val = progress + 1;
                 warmthLabel.setText("Warmth (1-10): " + val);
             }
-            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+            }
         });
 
         // Check if we passed item data for EDIT mode
@@ -158,16 +178,20 @@ public class FragAddItem extends Fragment {
             btnAddToWardrobe.setText("Save Changes");
         }
 
-        // Camera Launcher
+        // Camera Launcher with File Provider URI
         cameraLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
                 result -> {
-                    if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
-                        Bundle extras = result.getData().getExtras();
-                        if (extras != null) {
-                            capturedBitmap = (Bitmap) extras.get("data");
-                            imgCapturedPreview.setImageBitmap(capturedBitmap);
-                            imageError.setVisibility(View.GONE);
+                    if (result.getResultCode() == Activity.RESULT_OK) {
+                        try {
+                            if (photoUri != null) {
+                                capturedBitmap = MediaStore.Images.Media.getBitmap(requireActivity().getContentResolver(), photoUri);
+                                imgCapturedPreview.setImageBitmap(capturedBitmap);
+                                imageError.setVisibility(View.GONE);
+                            }
+                        } catch (Exception e) {
+                            e.printStackTrace();
+                            Toast.makeText(getContext(), "Failed to load captured photo", Toast.LENGTH_SHORT).show();
                         }
                     }
                 }
@@ -187,6 +211,18 @@ public class FragAddItem extends Fragment {
                             e.printStackTrace();
                             Toast.makeText(getContext(), "Failed to load image from gallery", Toast.LENGTH_SHORT).show();
                         }
+                    }
+                }
+        );
+
+        // Permission Launcher for Camera
+        requestPermissionLauncher = registerForActivityResult(
+                new ActivityResultContracts.RequestPermission(),
+                isGranted -> {
+                    if (isGranted) {
+                        openCamera();
+                    } else {
+                        Toast.makeText(getContext(), "Camera permission is required to take photos", Toast.LENGTH_SHORT).show();
                     }
                 }
         );
@@ -211,6 +247,7 @@ public class FragAddItem extends Fragment {
         btnBack.setOnClickListener(v -> Navigation.findNavController(v).popBackStack());
 
         // Add or Update Wardrobe Click
+        // Add or Update Wardrobe Click
         btnAddToWardrobe.setOnClickListener(v -> {
             String name = userItemName.getText().toString().trim();
             String category = userCategory.getSelectedItem().toString().toUpperCase();
@@ -221,6 +258,14 @@ public class FragAddItem extends Fragment {
             boolean waterproof = cbWaterproof.isChecked();
 
             boolean isValid = true;
+
+            // Check if image is captured/selected
+            if (capturedBitmap == null) {
+                imageError.setVisibility(View.VISIBLE);
+                isValid = false;
+            } else {
+                imageError.setVisibility(View.GONE);
+            }
 
             if (name.isEmpty()) {
                 userItemName.setError("Item name is required");
@@ -234,26 +279,23 @@ public class FragAddItem extends Fragment {
 
             if (!isValid) return;
 
+            // Rest of your submission code...
             String imagePath = "";
-            if (capturedBitmap != null) {
-                try {
-                    File cacheFile = new File(requireContext().getCacheDir(), "item_" + System.currentTimeMillis() + ".jpg");
-                    FileOutputStream fos = new FileOutputStream(cacheFile);
-                    capturedBitmap.compress(Bitmap.CompressFormat.JPEG, 90, fos);
-                    fos.flush();
-                    fos.close();
-                    imagePath = cacheFile.getAbsolutePath();
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
+            try {
+                File cacheFile = new File(requireContext().getCacheDir(), "item_" + System.currentTimeMillis() + ".jpg");
+                FileOutputStream fos = new FileOutputStream(cacheFile);
+                capturedBitmap.compress(Bitmap.CompressFormat.JPEG, 90, fos);
+                fos.flush();
+                fos.close();
+                imagePath = cacheFile.getAbsolutePath();
+            } catch (Exception e) {
+                e.printStackTrace();
             }
 
             ClothingItem item = new ClothingItem(name, category, primary_color, pattern, formality, warmth, waterproof);
-            if (!imagePath.isEmpty()) {
-                item.setImageUri(imagePath);
-            }
+            item.setImageUri(imagePath);
 
-            ApiService apiService = ApiClient.getClient().create(ApiService.class);
+            ApiService apiService = ApiClient.getClient(getContext()).create(ApiService.class);
 
             if (editingItemId != -1) {
                 // --- EDIT MODE (PUT) ---
@@ -321,13 +363,26 @@ public class FragAddItem extends Fragment {
         });
         return view;
     }
-
     private void openCamera() {
-        Intent takePictureIntent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
-        try {
-            cameraLauncher.launch(takePictureIntent);
-        } catch (Exception e) {
-            e.printStackTrace();
+        if (ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            Intent takePictureIntent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            try {
+                // Create a temporary file to store the camera image
+                File photoFile = new File(requireContext().getCacheDir(), "camera_temp_" + System.currentTimeMillis() + ".jpg");
+                photoUri = FileProvider.getUriForFile(
+                        requireContext(),
+                        requireContext().getPackageName() + ".fileprovider",
+                        photoFile
+                );
+
+                takePictureIntent.putExtra(MediaStore.EXTRA_OUTPUT, photoUri);
+                cameraLauncher.launch(takePictureIntent);
+            } catch (Exception e) {
+                e.printStackTrace();
+                Toast.makeText(getContext(), "Unable to open camera", Toast.LENGTH_SHORT).show();
+            }
+        } else {
+            requestPermissionLauncher.launch(Manifest.permission.CAMERA);
         }
     }
 

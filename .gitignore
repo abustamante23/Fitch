@@ -1,3 +1,11 @@
+# Android / Gradle / Build
+.gradle/
+build/
+.idea/caches/
+.idea/shelf/
+.idea/workspace.xml
+*.iml
+
 # Python
 __pycache__/
 *.pyc

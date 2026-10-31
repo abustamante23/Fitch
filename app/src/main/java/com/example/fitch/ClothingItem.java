@@ -1,6 +1,8 @@
 package com.example.fitch;
 
-public class ClothingItem {
+import java.io.Serializable;
+
+public class ClothingItem implements Serializable {
     private int id;
     private String name;
     private String category;

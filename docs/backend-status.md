@@ -1,0 +1,269 @@
+# Fitch Backend Status
+
+**Issue:** #4 — Issue 01: Audit Existing Backend and Identify Missing Functionality
+**Audit date:** November 16, 2026
+**Code audited:** `main` at `8a05cfe`. The `updateBackend` branch's 2 unmerged commits (`4d4ebd1`, `d4ba771`) touch DB config, models and schemas, but the same functionality is already on `main` (e.g. `backend/db.py` reads `DATABASE_URL` from the environment). There is no backend code anywhere other than `main`.
+
+This is a documentation-only change; no backend code, migrations or tests were modified.
+
+## How this audit was done
+
+| Method | Detail |
+| --- | --- |
+| Static review | Every file in `backend/` (10 modules, about 1,000 lines), both Alembic migrations, `alembic/env.py`, `tests/test_api.py`, `requirements.txt`, `.env.example`, `README.md`. |
+| Existing tests | `pytest tests/` in a clean virtualenv (Python 3.12, FastAPI 0.163.1, SQLAlchemy 2.1.8, Pydantic 2.14.3, Alembic 1.20.1). |
+| PostgreSQL check | A throwaway `postgres:16` Docker container: `alembic upgrade head`, `alembic current`/`heads`, `alembic check` (model vs. schema drift), and a constraint dump from `pg_constraint`. |
+| Behavioral probe | A script that drove the app through FastAPI's `TestClient` against that PostgreSQL database to exercise behavior the tests don't cover (validation, cross-user access, cascades, generation output, OpenAPI). The container was removed afterwards. |
+
+Evidence labels used throughout:
+- **Verified**: observed by running tests, migrations or the probe.
+- **Static**: read directly from the code.
+
+Paths are relative to the repo root.
+
+---
+
+## 1. Summary
+
+The backend is **further along than the open issue list suggests**. User accounts, saved-outfit CRUD, authorization and migrations are essentially done and covered by passing tests. The real gaps are:
+
+| Area | Status |
+| --- | --- |
+| User accounts / auth | **Complete** (minor hardening gaps) |
+| Wardrobe item CRUD | **Partial**: no single-item read, almost no input validation |
+| Image handling | **Missing**: only a free-text `image_uri` column; no upload, storage or serving |
+| Outfit generation | **Partial**: a working scoring engine, but it ignores outerwear, is case-sensitive on category, and returns minimal display data |
+| Saved outfits | **Complete** (one behavior decision outstanding) |
+| Database / migrations | **Complete** on PostgreSQL; no drift. Minor constraint gaps. |
+| Automated tests | **Partial**: 12/12 pass, SQLite only, no item or generation coverage |
+| Deployment (Docker, HTTPS) | **Missing** |
+| Documentation | **Partial**: README covers setup, auth and outfits, but not items, images or deployment |
+
+**Correction to `docs/frontend-audit-report.md`:** that report inferred that deleting a wardrobe item used in a saved outfit would fail with a foreign-key error (its item P1-8 and risk #8). **Testing against PostgreSQL showed the opposite: the delete succeeds** (§7, finding D1). The ORM relationship `ClothingItem.outfit_items` uses `cascade="all, delete-orphan"` (`backend/models.py:44`), so it deletes the outfit links before the item. The remaining issue is different: outfits can be left with fewer items, or none.
+
+---
+
+## 2. Architecture and stack
+
+| Component | Detail |
+| --- | --- |
+| Framework | FastAPI. The app is defined in `backend/main.py` and includes three routers: `routes_auth`, `routes_items`, `routes_outfits`. |
+| ORM / DB | SQLAlchemy (declarative) in `backend/db.py`. `DATABASE_URL` is read from the environment or `.env` (`db.py:9-11`), **falling back silently to `sqlite:///./Fitch.db`** if it isn't set. |
+| Migrations | Alembic. `alembic/env.py:18` takes the URL from `backend.db.DATABASE_URL`. Two revisions: `20261013_0001` (initial schema) → `20261029_0002` (`users.updated_at`). |
+| Auth | Argon2 password hashing (`argon2-cffi`) and HS256 JWT bearer tokens (`PyJWT`), in `backend/auth.py`. |
+| Generation | `backend/outfit_engine.py` (builds combinations) and `backend/scoring.py` (color, pattern, formality and recency scoring). |
+| Config | `JWT_SECRET_KEY` (required, ≥ 32 bytes, `auth.py:15-19`), `JWT_ALGORITHM` (default HS256), `ACCESS_TOKEN_EXPIRE_MINUTES` (default 60), `DATABASE_URL`. |
+| Not present | CORS middleware, static file serving, file upload handling, Dockerfile/Compose, logging config, rate limiting. |
+| Housekeeping | `backend/_init_.py` is an empty stray file (single underscores), separate from the real `backend/__init__.py`. `routes_items.py:15-20` defines its own `get_db`, duplicating the one in `auth.py:27-32`. `pytest` and `httpx` are needed to run the tests but **aren't in `requirements.txt`**. |
+
+---
+
+## 3. Endpoint reference
+
+All 18 routes below are present in `/openapi.json` (*Verified*). The `Auth` column means a `Authorization: Bearer <JWT>` header is required; without it the route returns `401 {"detail":"Not authenticated"}`. Validation failures return FastAPI's standard `422 {"detail":[{type, loc, msg, input}, …]}`.
+
+### Health
+
+| Method & path | Auth | Request | Success | Errors | Source |
+| --- | --- | --- | --- | --- | --- |
+| `GET /health` | No | (none) | `200 {"status":"ok"}` | (none) | `main.py:13-15` |
+
+### Authentication (`/auth`)
+
+| Method & path | Auth | Request body | Success | Errors | Source |
+| --- | --- | --- | --- | --- | --- |
+| `POST /auth/register` | No | `UserCreate {email: EmailStr, display_name: str (1–100), password: str (8–128)}` | `201 UserPublic {id, email, display_name, created_at, updated_at}` | 409 `Email already registered`; 422 | `routes_auth.py:12-33` |
+| `POST /auth/login` | No | `UserLogin {email: EmailStr, password: str}` | `200 {access_token, token_type:"bearer"}` | 401 `Invalid credentials`; 422 | `routes_auth.py:36-45` |
+| `GET /auth/me` | Yes | (none) | `200 UserPublic` | 401 | `routes_auth.py:48-50` |
+| `PATCH /auth/password` | Yes | `{current_password (8–128), new_password (8–128)}` | `204` | 401 wrong current password; 400 new == current; 422 | `routes_auth.py:53-71` |
+
+Emails are trimmed and lowercased on register and login, so login is case-insensitive (*Verified*). The JWT payload is `{sub: user_id, token_type: "access", exp}`, and all three claims are required when decoding (`auth.py:46-73`).
+
+### Wardrobe items (`/items`)
+
+`ClothingItemCreate` (`schemas.py:7-17`) has these fields:
+- Required: `name: str`, `category: str`, `primary_color: str`
+- Optional with defaults: `pattern = "SOLID"`, `formality = 5`, `warmth = 5`, `waterproof = false`
+- Optional, nullable: `image_uri`, `notes`, `user_id` (ignored)
+
+`ClothingItemRead` (`schemas.py:20-36`) adds `id`, `user_id`, `status`, `last_worn_at` and `created_at`.
+
+| Method & path | Auth | Request | Success | Errors | Source |
+| --- | --- | --- | --- | --- | --- |
+| `POST /items` | Yes | `ClothingItemCreate` | **`200`** `ClothingItemRead` (not 201) | 422 | `routes_items.py:23-34` |
+| `GET /items?status=` | Yes | optional `status` query (exact, case-sensitive match) | `200 [ClothingItemRead]` (caller's items only) | (none) | `routes_items.py:56-65` |
+| `PUT /items/{item_id}` | Yes | `ClothingItemCreate`, which means a **full replacement**: `name`, `category` and `primary_color` are required even when only one field changes | `200 ClothingItemRead` | 404 `Item not found` (missing or another user's item); 422 | `routes_items.py:37-53` |
+| `DELETE /items/{item_id}` | Yes | (none) | **`200 {"message":"Item deleted successfully"}`** (outfits use 204) | 404 | `routes_items.py:108-120` |
+| `POST /items/{item_id}/clean` | Yes | (none) | `200 ClothingItemRead` (status `CLEAN`) | 404 | `routes_items.py:68-80` |
+| `POST /items/{item_id}/dirty` | Yes | (none) | `200 ClothingItemRead` (status `DIRTY`) | 404 | `routes_items.py:83-95` |
+| `POST /items/laundry/reset` | Yes | (none) | `200 {"message":"All items set to CLEAN"}` | (none) | `routes_items.py:98-105` |
+| `GET /items/outfits` | Yes | (none) | `200` list of up to 10 `{top, bottom, shoes, top_id, bottom_id, shoes_id, item_ids}`. **No `response_model`.** | (none) | `routes_items.py:123-132`, `outfit_engine.py:7-47` |
+| ~~`GET /items/{item_id}`~~ | n/a | n/a | **Not implemented**: returns `405 Method Not Allowed` (*Verified*) | n/a | n/a |
+
+### Saved outfits (`/outfits`)
+
+| Method & path | Auth | Request | Success | Errors | Source |
+| --- | --- | --- | --- | --- | --- |
+| `POST /outfits` | Yes | `OutfitCreate {outfit_name: str (1–255), item_ids: [int] (≥ 1)}` | `201 OutfitRead {id, outfit_name, item_ids, created_at}`; item order kept through `display_order` | 400 blank name / duplicate ids; 404 any item missing or not owned; 422 | `routes_outfits.py:27-60` |
+| `GET /outfits` | Yes | (none) | `200 [OutfitRead]`, newest first | (none) | `routes_outfits.py:63-69` |
+| `GET /outfits/{outfit_id}` | Yes | (none) | `200 OutfitDetailResponse` (`OutfitRead` plus `items: [ClothingItemRead]` in order) | 404 | `routes_outfits.py:72-99` |
+| `PATCH /outfits/{outfit_id}` | Yes | `OutfitUpdate {outfit_name}` (rename only) | `200 OutfitRead` | 400 blank; 404; 422 | `routes_outfits.py:102-119` |
+| `DELETE /outfits/{outfit_id}` | Yes | (none) | `204` (also deletes its `outfit_items` rows) | 404 | `routes_outfits.py:122-135` |
+
+---
+
+## 4. Data model and constraints
+
+Tables are created by `alembic/versions/20261013_0001_merged_schema.py`, plus `users.updated_at` from `20261029_0002`.
+
+| Table | Columns (nullability) | Keys / constraints (as in PostgreSQL, *Verified*) |
+| --- | --- | --- |
+| `users` | `id`, `email` (NOT NULL), `display_name` (NOT NULL), `password_hash` (NOT NULL), `created_at` (NOT NULL), `updated_at` (NOT NULL) | PK `id`; unique index `ix_users_email` |
+| `clothing_items` | `id`, **`user_id` (NULLABLE)**, `name`, `category`, `primary_color` (NOT NULL); `pattern`, `image_uri`, `notes`, `formality`, `warmth`, `waterproof`, `status`, `last_worn_at`, **`created_at` (all NULLABLE)** | PK; FK `user_id → users.id` (**no ON DELETE**) |
+| `outfits` | `id`, `user_id` (NOT NULL), `outfit_name` (NOT NULL), `created_at` (NOT NULL) | PK; FK `user_id → users.id` (**no ON DELETE**) |
+| `outfit_items` | `id`, `outfit_id`, `item_id`, `display_order` (all NOT NULL) | PK; `UNIQUE(outfit_id, item_id)`; FK `item_id → clothing_items.id` and `outfit_id → outfits.id` (**no ON DELETE**) |
+
+- **Model vs. migration drift:** none. `alembic check` reports "No new upgrade operations detected" (*Verified*, PostgreSQL 16).
+- **Migration state:** `alembic upgrade head` succeeds on an empty PostgreSQL database, and `alembic current` == `alembic heads` == `20261029_0002` (*Verified*).
+- **Deletes are cascaded by the ORM, not the database.** `Outfit.outfit_items` and `ClothingItem.outfit_items` use `cascade="all, delete-orphan"` (`models.py:44, 60`). This works through the API (*Verified*), but a raw SQL `DELETE` of an item or outfit would hit the foreign keys.
+- **Missing constraints:**
+  - `clothing_items.user_id` is nullable, so an ownerless item is possible at the database level.
+  - No `CHECK` constraints on `category`, `pattern`, `status`, `formality` (1–10) or `warmth` (1–10).
+  - `created_at` is nullable on `clothing_items`.
+  - Users can't be deleted at all: there's no endpoint, and the foreign keys have no cascade.
+- **Fields some issues mention that don't exist:** there is **no `season` column** (#6, #8 mention one) and **no `photo_url` column** (#6, #7). The image column is `image_uri`.
+- **Never written:** `last_worn_at` is read by the recency scoring (`scoring.py:234-263`), but **no endpoint ever sets it**, so recency always scores every item as "never worn" (*Static*).
+
+---
+
+## 5. Feature status matrix
+
+| Feature | Status | Evidence | Gaps |
+| --- | --- | --- | --- |
+| Registration | Complete | `routes_auth.py:12-33`; tests `test_register_new_user_and_login`, `test_duplicate_email_rejected` | A whitespace-only `display_name` is accepted and stored as `""`: `min_length` is checked before `.strip()` (*Verified*) |
+| Login / JWT | Complete | `routes_auth.py:36-45`, `auth.py:46-88`; tests for invalid login and expired/tampered JWTs | No refresh token (acceptable for MVP) |
+| Current user | Complete | `GET /auth/me`; test `test_invalid_login_and_auth_me` | (none) |
+| Change password | Complete | `PATCH /auth/password`; test `test_change_password_authenticated_flow` | (none) |
+| Password security | Complete | Argon2 (`auth.py:23,35-43`); test `test_password_stored_hashed`; `password_hash` never in responses (tested) | (none) |
+| Create item | Partial | `POST /items` (*Verified*) | No validation (*Verified*): empty `name` accepted, any `category` (e.g. `HAT`, lowercase `top`), `formality: 99`, any `primary_color` text (e.g. `Blue`), any `image_uri` string (e.g. `../../etc/passwd`). Returns 200, not 201. |
+| List items | Complete | `GET /items`, user-scoped; test `test_user_cannot_access_other_users_wardrobe_or_generation` | `status` filter is case-sensitive (`?status=clean` → `[]`, *Verified*) |
+| Read single item | **Missing** | `GET /items/{id}` → 405 (*Verified*) | Needs an endpoint |
+| Update item | Partial | `PUT /items/{id}`, owner-scoped (cross-user → 404, *Verified*) | Full replacement only; no partial update; same validation gaps as create; **no test** |
+| Delete item | Complete | `DELETE /items/{id}`, owner-scoped (*Verified*); removes outfit links via the ORM cascade (*Verified*) | Can leave saved outfits with fewer or zero items (§7 D1); **no test** |
+| Laundry status | Complete | clean/dirty/reset endpoints, owner-scoped (*Verified*) | **No test**; not used by the Android app |
+| Image upload / storage / serving | **Missing** | Only the `image_uri` string column | Needs a multipart upload endpoint, file validation, storage directory, static serving and cleanup (issue #7) |
+| Outfit generation | Partial | `GET /items/outfits` → `generate_outfits()`; user-scoped (tested); excludes DIRTY items (*Verified*) | Considers **only TOP/BOTTOM/SHOES**, so OUTERWEAR is ignored (`outfit_engine.py:19-21`). Exact uppercase category match, so lowercase `top` items are silently excluded (*Verified*). Color scoring expects hex but accepts names, which score as neutral gray (`scoring.py:22-24`). Returns `[]` with no reason when the wardrobe is insufficient. Response has names and ids only (no image, color or category). Recency data never populated. No response schema (`GeneratedOutfitItem` in `schemas.py:109-117` is unused). |
+| Save outfit | Complete | `POST /outfits`; tests `test_saved_outfit_workflow_and_order`, `test_outfit_validation_and_partial_record_guards` | (none) |
+| List / detail outfits | Complete | `GET /outfits`, `GET /outfits/{id}` (tested) | (none) |
+| Rename outfit | Complete | `PATCH /outfits/{id}` (tested) | Can't change an outfit's items |
+| Delete outfit | Complete | `DELETE /outfits/{id}` (tested) | (none) |
+| Authorization / ownership | Complete | Every item and outfit route depends on `get_current_user`; owner checks on all by-id routes (tests plus probe: cross-user PUT/DELETE/dirty → 404) | (none) |
+| Migrations | Complete | §4 | Constraint gaps (§4) |
+| CORS | Not configured | No `CORSMiddleware` | Not needed for the native Android client; only matters for browser clients |
+| Deployment | **Missing** | No Dockerfile, Compose, reverse proxy or backup config | Issue #12 |
+
+---
+
+## 6. Test results
+
+```
+pytest tests/  →  12 passed, 48 warnings in 15.05s   (Verified)
+```
+
+| Test | Covers |
+| --- | --- |
+| `test_register_new_user_and_login` | Register, login, no `password_hash` in response |
+| `test_duplicate_email_rejected` | 409 on duplicate email |
+| `test_password_stored_hashed` | Argon2 hash in DB |
+| `test_invalid_login_and_auth_me` | 401 on bad password; `/auth/me` |
+| `test_expired_and_tampered_jwt_rejected` | Expired and tampered JWT → 401 |
+| `test_change_password_authenticated_flow` | Password change paths |
+| `test_user_cannot_access_other_users_wardrobe_or_generation` | Item list and generation isolation |
+| `test_saved_outfit_workflow_and_order` | Create/list/detail outfit, item order |
+| `test_outfit_validation_and_partial_record_guards` | Outfit validation, cross-user item rejection, no partial records |
+| `test_user_cannot_modify_or_delete_other_users_outfit` | Outfit ownership |
+| `test_rename_and_delete_outfit_only_changes_targeted_record` | Rename and delete isolation |
+| `test_without_auth_requests_are_rejected` | 401 without a token |
+
+**How the tests run:** each test gets a fresh SQLite file under `tmp_path`, with `python -m alembic upgrade head` run as a subprocess (`tests/test_api.py:12-50`). This needs `pytest` and `httpx` installed, which `requirements.txt` doesn't list, and a `python` executable on `PATH`.
+
+**Warnings:** `datetime.utcnow()` is deprecated (`models.py:14-15,41,57`; `scoring.py:241`). Starlette also warns that its `TestClient` is moving from `httpx` to `httpx2`. Neither is failing today.
+
+**Coverage gaps:**
+- No tests for item create validation, `PUT /items`, `DELETE /items`, the clean/dirty/reset endpoints, or the content and ranking of generated outfits.
+- Nothing tests deleting an item that belongs to an outfit, or images.
+- **All tests run on SQLite**, which doesn't enforce foreign keys by default. PostgreSQL behavior was checked only by this audit's one-off probe.
+
+---
+
+## 7. Known limitations and defects
+
+Ranked by impact on the MVP.
+
+| # | Severity | Finding | Evidence |
+| --- | --- | --- | --- |
+| D1 | Medium | Deleting an item removes it from saved outfits silently, so outfits can end up with **zero items** and still appear in `GET /outfits`. The behavior needs a product decision (block the delete, delete empty outfits, or keep and flag them). | *Verified* on PostgreSQL: the outfit kept `item_ids: []` after both of its items were deleted |
+| D2 | **High** | No image upload or serving; `image_uri` accepts any string. The Android app's images can't be stored server-side or shown on other devices. | `schemas.py:15`; *Verified* arbitrary string accepted |
+| D3 | **High** | Android/backend field mismatch: the Android app sends `imageUri`, Pydantic silently ignores it, and `image_uri` stays `null`. | *Verified*: `POST /items` with `imageUri` → `image_uri: null` |
+| D4 | Medium | No item input validation: empty names, unknown or lowercase categories, out-of-range formality/warmth. Bad categories make items silently invisible to generation. | *Verified* (§5) |
+| D5 | Medium | Generation ignores OUTERWEAR, gives no reason when it returns `[]`, returns no display data, and its color scoring expects hex while the Android app sends color names. | `outfit_engine.py:19-21`, `scoring.py:22-24`; *Verified* |
+| D6 | Medium | `.env.example`'s placeholder `JWT_SECRET_KEY=REPLACE_WITH_SECURE_RANDOM_SECRET` is 33 bytes, so it **passes** the ≥ 32-byte check. A deployment that forgets to change it runs with a publicly known signing key. | `.env.example:3`, `auth.py:18` |
+| D7 | Low | `GET /items/{id}` is missing (405). | *Verified* |
+| D8 | Low | `PUT /items/{id}` requires every required field; there's no partial update. | *Verified* (422 on `{name}` only) |
+| D9 | Low | A whitespace-only `display_name` is stored as an empty string. | *Verified* |
+| D10 | Low | Inconsistent status codes: `POST /items` returns 200 while `POST /outfits` returns 201; `DELETE /items` returns 200 with a body while `DELETE /outfits` returns 204. | §3 |
+| D11 | Low | `last_worn_at` is never set, so the recency part of the score is constant. | §4 |
+| D12 | Low | If `DATABASE_URL` is unset, the app silently falls back to SQLite `./Fitch.db`, which can hide a misconfigured deployment. | `db.py:11` |
+| D13 | Low | Housekeeping: stray `backend/_init_.py`, duplicate `get_db`, unused schemas (`ClothingItemSummary`, `GeneratedOutfitItem`) and helper (`score_outfit_detailed`), test dependencies missing from `requirements.txt`, deprecated `utcnow()`. | §2, §6 |
+
+No 500 errors or leaked internal details were seen during the probe.
+
+---
+
+## 8. MVP comparison
+
+| MVP pillar | Required capability | Backend status |
+| --- | --- | --- |
+| **User accounts** | Register, log in, authenticated access, secure passwords | ✅ Complete and tested |
+| **Digital wardrobe management** | Add, view, edit, delete items with attributes and photos | ⚠️ Partial: CRUD works (except single-item GET) with ownership enforced, but **photos are not supported** and input isn't validated |
+| **Outfit generation** | Generate outfits from the user's own items; save and view them | ⚠️ Partial: scored generation exists but is narrow (3 categories, minimal output, not used by the Android app); saving and viewing are ✅ complete |
+
+**Minimum backend work to meet the MVP:**
+1. Image upload and serving (#7), and fix the `image_uri` contract with Android (#13).
+2. Item validation (category, name, ranges) and `GET /items/{id}` (#6).
+3. Decide how item deletion should affect saved outfits (#6/#9).
+4. Broaden the generation output: display fields, outerwear, a reason when nothing can be generated (#8).
+5. Deployment (#12).
+
+---
+
+## 9. Cross-reference with other backend issues
+
+Each row says what is **already implemented** (with evidence), so the issue can be trimmed or closed.
+
+| Issue | Already implemented | Remaining | Suggested action |
+| --- | --- | --- | --- |
+| **#5** Synchronize Alembic Migrations | `env.py` reads `DATABASE_URL` from the environment (`alembic/env.py:18` via `db.py:9-11`); `upgrade head` succeeds on PostgreSQL 16; `current == heads`; `alembic check` finds no drift; all 4 MVP tables, foreign keys and the unique constraint exist (*Verified*) | Decide on database-level `ON DELETE` rules; make `clothing_items.user_id` NOT NULL; add a schema verification test; apply to the team's real dev database (not accessible to this audit) | **Mostly done.** Narrow to the constraint changes and the dev-DB check. |
+| **#6** Complete Wardrobe Item CRUD | Create, list, update and delete; user association; ownership on every by-id route (cross-user → 404); 404 for invalid ids; deleting an item used in outfits keeps the DB consistent through the ORM cascade (*Verified*) | `GET /items/{id}`; field validation; consistent 201/204 codes; tests for item CRUD. Note: there is **no `season` field** and the photo field is `image_uri`, not `photo_url`, so the issue text needs updating. | **Partial.** Keep open with a reduced scope. |
+| **#7** Image Upload and Storage | Only an `image_uri` string column | Everything in the issue | **Not started.** Highest backend priority. |
+| **#8** Complete Outfit Generation | User-scoped generation (tested); scoring on color, pattern, formality and recency; DIRTY items excluded; no duplicate items within an outfit (one per category); returns `item_ids` for saving; handles an insufficient wardrobe by returning `[]` (*Verified*) | Outerwear; display info (image, category, color) in the response; a reason when empty; case-insensitive categories; a response schema; no `season` attribute exists to use | **Partial.** |
+| **#9** Saved Outfit CRUD | Create, list, detail, rename and delete; ownership; duplicate-id rejection; item existence and ownership validation; order preserved; outfit delete removes link rows; no partial records on failed create; 5 regression tests (all *Verified* passing) | Define and test what happens to an outfit when its items are deleted (D1); optional: edit an outfit's items | **Mostly done.** Close once D1 is decided. |
+| **#10** Harden Authentication | Argon2 hashing; hashes never returned; secret from env with a length check; expiry and invalid-token handling; every item and outfit route requires auth; ownership on every operation; duplicate email → 409; no internal details in errors; regression tests (all tested or *Verified*) | Reject the placeholder secret (D6); strip `display_name` before validating (D9); optional rate limiting | **Mostly done.** Two small fixes. |
+| **#11** Automated Tests | 12 passing tests covering auth, isolation and saved outfits | PostgreSQL test database; item CRUD, image, generation and item-delete-with-outfit tests; add `pytest`/`httpx` to requirements (or a `requirements-dev.txt`) | **Partial.** |
+| **#12** Containerize and Deploy | Nothing (no Docker files) | Everything | **Not started.** |
+| **#13** Prepare Endpoints for Android | All 18 routes in OpenAPI; standard FastAPI error shapes; CORS correctly absent for a native client | Fix the `imageUri`/`image_uri` contract; reachable image URLs; add display fields to generation; consistent status codes; decide whether Android should use `GET /items/outfits` (it currently generates on-device) | **Partial.** |
+| **#14** API Documentation and Deployment Instructions | README covers setup, `.env`, Alembic, running uvicorn, auth endpoints with examples, outfit APIs and tests; `.env.example` exists with no real secrets | Item endpoints, image storage, Docker and DigitalOcean deployment, troubleshooting; this document's §3 can serve as the endpoint reference | **Partial.** |
+| **#15** End-to-End Validation | (none, by design) | Everything; depends on #7, #12, #13 | **Not started** (final step). |
+
+---
+
+## 10. Recommended next steps
+
+In order:
+1. **#7 Image upload** (D2) together with **#13's image contract fix** (D3). Without these, wardrobe photos can't work.
+2. **#6 item validation + `GET /items/{id}`** (D4, D7). Small effort, and it protects generation from invisible items.
+3. **Decide D1** (item deletion vs. saved outfits) and close **#9**.
+4. **#10 quick fixes** (D6, D9) and close it.
+5. **#8 generation output**: add display fields and outerwear, or agree that the Android app's on-device generation is the MVP and narrow #8 accordingly.
+6. **#11 tests**: add `requirements-dev.txt` and tests for items, generation and item deletion; optionally a PostgreSQL CI job.
+7. **#12 deployment**, then **#14 docs**, then **#15 end-to-end validation**.

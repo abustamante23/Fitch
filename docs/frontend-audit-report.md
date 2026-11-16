@@ -48,7 +48,7 @@ The app has every screen the MVP needs: login, register, wardrobe, add/edit item
 **Primary blockers**
 - The base URL is hardcoded to `http://127.0.0.1:8000/` (`…/fitch/ApiClient.java:13`). On an emulator that address is the emulator itself. It only works with `adb reverse tcp:8000 tcp:8000`, and the README doesn't document that (*Inferred*).
 - `minSdk = 36` (`app/build.gradle.kts:13`), so the app only installs on Android 16+ devices or emulators.
-- Backend: deleting an item that is part of a saved outfit is likely to fail. The `outfit_items.item_id` foreign key has no `ON DELETE` rule (`alembic/versions/20261013_0001_merged_schema.py:82`), so PostgreSQL will reject the delete and the app shows "Failed to delete item" (*Inferred*).
+- Backend: deleting an item that is part of a saved outfit **succeeds**, but it silently removes the item from those outfits, which can leave a saved outfit with zero items. *(Corrected Nov 16, 2026: this originally said the delete would fail on the foreign key. Testing on PostgreSQL in the backend audit showed the ORM cascade on `ClothingItem.outfit_items` (`backend/models.py:44`) removes the outfit links first. See `docs/backend-status.md` §7 D1.)*
 
 **Readiness for December 1:** **at risk, but achievable with reduced scope.** About 10 hours of P0 work remain, against roughly 13–14 available developer-hours (Nov 16–30). P0 plus the cheapest P1 items fit. The full P1 list (about 19–20 h with P0) does not. See §8.
 
@@ -121,7 +121,7 @@ app/src/main/res/menu/bottom_nav_menu.xml
 | Wardrobe list | Partial | 80 | `FragWardrobe` grid (`FragWardrobe.java:47-80`), `GET /items` (`:138-178`), search and chip filter (`:101-127`, `filterClothes()` `:200-212`), 401 → login (`:155-159`), logout (`:87-91`). | No empty state, no loading state. Item images never display (see image handling). Fetches twice on first show (`:94` and `onResume` `:133-136`). |
 | Add wardrobe item | Partial | 75 | `FragAddItem` form (`FragAddItem.java:66-180`), validation (`:260-280`), `POST /items` (`:333-361`). | The item is created, but its image is lost (the `imageUri`/`image_uri` mismatch). No loading state or double-submit guard. Unsaved photo is lost on rotation. |
 | Edit wardrobe item | Partial | 50 | Edit button → `FragWardrobe.onEditClick` (`FragWardrobe.java:51-65`) bundles the fields, and `FragAddItem` pre-fills them and calls `PUT /items/{id}` (`FragAddItem.java:131-179`, `:300-331`). | **Blocked:** an image is required (`:263-265`), but no image is ever passed in (the bundle has no `item_image_uri`, and the backend returns none), so Save always fails unless the user picks a new photo. The header still says "Add Item" (`frag_add_item.xml:31`). |
-| Delete wardrobe item | Partial | 85 | Confirmation dialog (`FragWardrobe.java:67-78`), `DELETE /items/{id}` and refresh (`:180-198`). | Likely to fail for items used in a saved outfit (backend foreign key, see §9). No 401 handling on this call. |
+| Delete wardrobe item | Partial | 85 | Confirmation dialog (`FragWardrobe.java:67-78`), `DELETE /items/{id}` and refresh (`:180-198`). | Deleting an item used in saved outfits succeeds but silently removes it from them, and outfits can be left empty (backend behavior, see §9 and `docs/backend-status.md` D1). No 401 handling on this call. |
 | Clothing image handling | Partial | 35 | Camera via `FileProvider` and runtime permission (`FragAddItem.java:182-228`, `:366-387`), gallery picker (`:201-216`, `:389-397`), preview, compressed JPEG written to `cacheDir` (`:283-293`), display through `BitmapFactory.decodeFile` (`AdaptWardrobe.java:39-44`). | **Not persisted:** the field-name mismatch (`ClothingItem.java:16` vs `backend/schemas.py:15`). Images live in `cacheDir`, which the OS can clear, and the path only works on the same device. Full-resolution decoding runs on the UI thread. `photoUri` is lost on rotation. |
 | Outfit generation | Partial | 75 | `FragGenerate` category checkboxes → `GET /items` → one random item per category (`FragGenerate.java:135-195`). Regenerate all/selected (`:221-313`). State survives rotation (`:47-68`). | Random pick on the client. The backend scoring engine `GET /items/outfits` is unused, and item `status` (CLEAN/DIRTY) is ignored. With the default all-4-checked, generation fails if *any* category is empty (`:153-156`). The result view is swapped in-place, so system Back exits the tab instead of returning to the input view. No 401 handling. |
 | Saved outfits | Partial | 70 | Save dialog → `POST /outfits` (`FragGenerate.java:316-358`). `FragOutfits` lists them through `GET /outfits`, mapping item names via `GET /items` (`FragOutfits.java:62-124`). Delete with confirmation (`:41-48`, `:126-144`). | No empty state, no outfit detail view and no item images on outfit cards (text only, `AdaptOutfits.java:72-88`). No rename (backend `PATCH /outfits/{id}` exists). |
@@ -294,7 +294,7 @@ Effort is in developer-hours for one developer. **[Fix]** = existing code needs 
 | P1-5 | Restrict HTTP body logging to debug builds | Fix | 0.25 h | None | `ApiClient.java:23-24`, `app/build.gradle.kts` |
 | P1-6 | Lower `minSdk` so the app runs on common devices | Fix | 0.5 h | None | `app/build.gradle.kts:13` |
 | P1-7 | Down-sample images off the UI thread | Fix | 1.0 h | P0-1 | `AdaptWardrobe.java:39-44`, `FragGenerate.java:372-381`, `FragAddItem.java:188,207` |
-| P1-8 | Deleting an item used in an outfit | Fix | 0.5 h FE (+ backend) | **Backend:** add `ON DELETE CASCADE` or return 409 | `FragWardrobe.java:180-198` |
+| P1-8 | Warn before deleting an item used in saved outfits | Fix | 0.5 h FE (+ backend decision) | **Backend:** decide whether to block the delete, delete empty outfits, or keep them (`docs/backend-status.md` D1) | `FragWardrobe.java:67-78`, `FragOutfits.java` |
 | P1-9 | Instrumented smoke tests for critical flows | New | 2.5 h | P0-3, P0-4 | `app/src/androidTest/` |
 | | **P1 total** | | **≈7.25 h** | | |
 
@@ -319,8 +319,8 @@ Effort is in developer-hours for one developer. **[Fix]** = existing code needs 
 **P1-7 Down-sample images off the UI thread.** Decode images with `inSampleSize` (or similar, without adding dependencies).
 *Acceptance:* scrolling a 20-item wardrobe with photos is smooth with no out-of-memory errors.
 
-**P1-8 Deleting an item used in an outfit.** Coordinate with the backend owner, then show a specific message or refresh outfits.
-*Acceptance:* deleting such an item either succeeds (outfits update) or shows a clear explanation.
+**P1-8 Warn before deleting an item used in saved outfits.** The delete already succeeds on the backend, but it silently removes the item from saved outfits and can leave empty ones. Once the backend owner decides the behavior, mention affected outfits in the delete confirmation and handle empty outfits in the Outfits list.
+*Acceptance:* the user is told before deleting an item that's in saved outfits, and no empty outfit appears in the Outfits list without explanation.
 
 **P1-9 Instrumented smoke tests for critical flows.** Espresso tests for login validation and the add-item form validation. Optionally, a mocked-server test for the wardrobe list.
 *Acceptance:* `connectedDebugAndroidTest` passes with at least 3 meaningful tests.
@@ -356,7 +356,7 @@ Effort is in developer-hours for one developer. **[Fix]** = existing code needs 
 | Sat Nov 29 – Sun Nov 30 | 1.5 (+ buffer) | P0-7 end-to-end test pass in both orientations against the live backend; bug fixes; freeze | Demo script passes; final build tagged |
 | Mon Dec 1 | (none) | **Submission** | (none) |
 
-**Backend dependencies to request now (by Nov 19):** confirm the backend can be run with `--host 0.0.0.0` for device testing; fix the `outfit_items.item_id` foreign-key delete behavior (P1-8); confirm `image_uri` is the intended field for images.
+**Backend dependencies to request now (by Nov 19):** confirm the backend can be run with `--host 0.0.0.0` for device testing; decide what should happen to saved outfits when one of their items is deleted (P1-8; the delete itself works); confirm `image_uri` is the intended field for images.
 
 **Minimum functionality that must work by Dec 1:** register/login/logout; add, list, edit and delete items with photos that persist; generate and save an outfit; view and delete saved outfits; every screen usable in portrait and landscape; visible validation and error messages.
 
@@ -388,7 +388,7 @@ Effort is in developer-hours for one developer. **[Fix]** = existing code needs 
 | 5 | **High** | No automated tests and no runtime verification so far; unknown crash paths (e.g. `getContext()` null after leaving a screen) | P0-7 manual pass; P1-2 if time allows |
 | 6 | **Medium** | `minSdk 36` limits test and demo devices to Android 16+ | P1-6 |
 | 7 | **Medium** | Back-stack loop and logout leaving authenticated screens reachable | P0-4 |
-| 8 | **Medium** | Deleting an item in a saved outfit likely returns 500 (backend foreign key) | P1-8; coordinate with backend |
+| 8 | **Low** | Deleting an item in a saved outfit silently removes it from that outfit and can leave empty outfits *(corrected: the delete succeeds; it does not fail on a foreign key)* | P1-8; coordinate with backend |
 | 9 | **Medium** | The schedule has almost no slack (≈ 12 h of work in 13–14 h); Thanksgiving week | Strict P0-first ordering; freeze on Nov 30 |
 | 10 | **Low** | Committed `local.properties` and build/IDE artifacts cause merge noise and break builds on other machines | P2-8 |
 | 11 | **Low** | Passwords/JWT in logcat from BODY logging | P1-5 |

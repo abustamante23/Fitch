@@ -28,7 +28,9 @@ class ClothingItem(Base):
     category = Column(String, nullable=False)
     primary_color = Column(String, nullable=False)
     pattern = Column(String, default="SOLID")
-    image_uri = Column(String, nullable=True)
+    # Server-generated storage key ("<uuid4 hex>.<ext>") of the item's image file. Never sent to
+    # clients; the public reference is the computed ``image_uri`` property below.
+    image_key = Column(String(64), nullable=True)
     notes = Column(String, nullable=True)
 
     formality = Column(Integer, default=5)
@@ -46,6 +48,15 @@ class ClothingItem(Base):
     @property
     def color_hex(self):
         return self.primary_color
+
+    @property
+    def image_uri(self):
+        """Relative URL of the item's image, or None. Clients resolve it against the API base URL."""
+        if not self.image_key or self.id is None:
+            return None
+        from .images import image_uri_for
+
+        return image_uri_for(self.id, self.image_key)
 
 
 class Outfit(Base):

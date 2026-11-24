@@ -148,8 +148,10 @@ def _start_app(tmp_path, secret, algorithm="HS256"):
             "JWT_SECRET_KEY": secret,
             "JWT_ALGORITHM": algorithm,
             "ACCESS_TOKEN_EXPIRE_MINUTES": "60",
+            "IMAGE_STORAGE_DIR": str(tmp_path / "images"),
         }
     )
+    env.pop("IMAGE_STORAGE_REQUIRE_MOUNT", None)
     return subprocess.run(
         [sys.executable, "-c", "import backend.main"],
         cwd=str(REPO_ROOT),

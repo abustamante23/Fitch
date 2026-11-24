@@ -6,6 +6,8 @@
 
 This is a documentation-only change; no backend code, migrations or tests were modified.
 
+> **Update (November 24, 2026, issue #10):** image upload, storage, retrieval, replacement, deletion and cleanup are now implemented. `clothing_items.image_uri` was replaced by `image_key` (migration `20261124_0003`), and the API computes `image_uri`. This resolves D2 and the server side of D3. See README "Wardrobe images". Findings below are otherwise as of the audit date.
+
 ## How this audit was done
 
 | Method | Detail |
@@ -31,7 +33,7 @@ The backend is **further along than the open issue list suggests**. User account
 | --- | --- |
 | User accounts / auth | **Complete** (minor hardening gaps) |
 | Wardrobe item CRUD | **Partial**: no single-item read, almost no input validation |
-| Image handling | **Missing**: only a free-text `image_uri` column; no upload, storage or serving |
+| Image handling | **Missing**: only a free-text `image_uri` column; no upload, storage or serving. *Resolved by #10.* |
 | Outfit generation | **Partial**: a working scoring engine, but it ignores outerwear, is case-sensitive on category, and returns minimal display data |
 | Saved outfits | **Complete** (one behavior decision outstanding) |
 | Database / migrations | **Complete** on PostgreSQL; no drift. Minor constraint gaps. |
@@ -151,7 +153,7 @@ Tables are created by `alembic/versions/20261013_0001_merged_schema.py`, plus `u
 | Update item | Partial | `PUT /items/{id}`, owner-scoped (cross-user → 404, *Verified*) | Full replacement only; no partial update; same validation gaps as create; **no test** |
 | Delete item | Complete | `DELETE /items/{id}`, owner-scoped (*Verified*); removes outfit links via the ORM cascade (*Verified*) | Can leave saved outfits with fewer or zero items (§7 D1); **no test** |
 | Laundry status | Complete | clean/dirty/reset endpoints, owner-scoped (*Verified*) | **No test**; not used by the Android app |
-| Image upload / storage / serving | **Missing** | Only the `image_uri` string column | Needs a multipart upload endpoint, file validation, storage directory, static serving and cleanup (issue #7) |
+| Image upload / storage / serving | **Missing** (*resolved by #10*) | Only the `image_uri` string column | Needs a multipart upload endpoint, file validation, storage directory, static serving and cleanup (issue #7) |
 | Outfit generation | Partial | `GET /items/outfits` → `generate_outfits()`; user-scoped (tested); excludes DIRTY items (*Verified*) | Considers **only TOP/BOTTOM/SHOES**, so OUTERWEAR is ignored (`outfit_engine.py:19-21`). Exact uppercase category match, so lowercase `top` items are silently excluded (*Verified*). Color scoring expects hex but accepts names, which score as neutral gray (`scoring.py:22-24`). Returns `[]` with no reason when the wardrobe is insufficient. Response has names and ids only (no image, color or category). Recency data never populated. No response schema (`GeneratedOutfitItem` in `schemas.py:109-117` is unused). |
 | Save outfit | Complete | `POST /outfits`; tests `test_saved_outfit_workflow_and_order`, `test_outfit_validation_and_partial_record_guards` | (none) |
 | List / detail outfits | Complete | `GET /outfits`, `GET /outfits/{id}` (tested) | (none) |
@@ -203,8 +205,8 @@ Ranked by impact on the MVP.
 | # | Severity | Finding | Evidence |
 | --- | --- | --- | --- |
 | D1 | Medium | Deleting an item removes it from saved outfits silently, so outfits can end up with **zero items** and still appear in `GET /outfits`. The behavior needs a product decision (block the delete, delete empty outfits, or keep and flag them). | *Verified* on PostgreSQL: the outfit kept `item_ids: []` after both of its items were deleted |
-| D2 | **High** | No image upload or serving; `image_uri` accepts any string. The Android app's images can't be stored server-side or shown on other devices. | `schemas.py:15`; *Verified* arbitrary string accepted |
-| D3 | **High** | Android/backend field mismatch: the Android app sends `imageUri`, Pydantic silently ignores it, and `image_uri` stays `null`. | *Verified*: `POST /items` with `imageUri` → `image_uri: null` |
+| D2 | **High** (*resolved by #10*) | No image upload or serving; `image_uri` accepts any string. The Android app's images can't be stored server-side or shown on other devices. | `schemas.py:15`; *Verified* arbitrary string accepted |
+| D3 | **High** (*server side resolved by #10; Android work in FE-02 #20*) | Android/backend field mismatch: the Android app sends `imageUri`, Pydantic silently ignores it, and `image_uri` stays `null`. | *Verified*: `POST /items` with `imageUri` → `image_uri: null` |
 | D4 | Medium | No item input validation: empty names, unknown or lowercase categories, out-of-range formality/warmth. Bad categories make items silently invisible to generation. | *Verified* (§5) |
 | D5 | Medium | Generation ignores OUTERWEAR, gives no reason when it returns `[]`, returns no display data, and its color scoring expects hex while the Android app sends color names. | `outfit_engine.py:19-21`, `scoring.py:22-24`; *Verified* |
 | D6 | Medium | `.env.example`'s placeholder `JWT_SECRET_KEY=REPLACE_WITH_SECURE_RANDOM_SECRET` is 33 bytes, so it **passes** the ≥ 32-byte check. A deployment that forgets to change it runs with a publicly known signing key. | `.env.example:3`, `auth.py:18` |

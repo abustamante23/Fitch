@@ -1,15 +1,24 @@
+import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from . import images
 from .auth import get_current_user
 from .db import SessionLocal
 from .models import ClothingItem, User
 from .outfit_engine import generate_outfits
-from .schemas import ClothingItemCreate, ClothingItemRead
+from .schemas import ClothingItemCreate, ClothingItemRead, ImageUploadResponse
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/items", tags=["items"])
+
+# How many times an image-key swap is retried if another request changed the key between
+# reading and writing it. Only reachable on databases without row locks (SQLite).
+IMAGE_SWAP_ATTEMPTS = 5
 
 
 def get_db():
@@ -18,6 +27,52 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def _owned_item_or_404(db: Session, item_id: int, user: User) -> ClothingItem:
+    item = db.query(ClothingItem).filter(ClothingItem.id == item_id, ClothingItem.user_id == user.id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return item
+
+
+class _ItemMissing(Exception):
+    pass
+
+
+def _swap_image_key(db: Session, item_id: int, user_id: int, new_key: Optional[str]) -> Optional[str]:
+    """Atomically replace an item's image key and commit. Returns the previous key.
+
+    Each attempt is one short transaction: lock the row (PostgreSQL ``SELECT ... FOR UPDATE``),
+    read the current key, then update it only if it is still that key (compare-and-swap, which
+    also keeps this correct on SQLite, where FOR UPDATE is ignored). The returned key is exactly
+    the one this commit stopped referencing, so the caller may delete that file and no other.
+    Raises ``_ItemMissing`` if the item does not exist or is not the user's.
+    """
+    owned = (ClothingItem.id == item_id, ClothingItem.user_id == user_id)
+    for _ in range(IMAGE_SWAP_ATTEMPTS):
+        try:
+            row = db.execute(select(ClothingItem.image_key).where(*owned).with_for_update()).first()
+            if row is None:
+                db.rollback()
+                raise _ItemMissing()
+            old_key = row.image_key
+            result = db.execute(
+                update(ClothingItem)
+                .where(*owned, ClothingItem.image_key.is_not_distinct_from(old_key))
+                .values(image_key=new_key)
+                .execution_options(synchronize_session=False)
+            )
+            if result.rowcount == 1:
+                db.commit()
+                return old_key
+            db.rollback()
+        except _ItemMissing:
+            raise
+        except Exception:
+            db.rollback()
+            raise
+    raise HTTPException(status_code=409, detail="The image was changed by another request. Please retry.")
 
 
 @router.post("", response_model=ClothingItemRead)
@@ -41,9 +96,7 @@ def update_item(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    item = db.query(ClothingItem).filter(ClothingItem.id == item_id, ClothingItem.user_id == current_user.id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Item not found")
+    item = _owned_item_or_404(db, item_id, current_user)
 
     for key, value in payload.model_dump(exclude={"user_id"}, exclude_none=True).items():
         setattr(item, key, value)
@@ -71,9 +124,7 @@ def mark_clean(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    item = db.query(ClothingItem).filter(ClothingItem.id == item_id, ClothingItem.user_id == current_user.id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Item not found")
+    item = _owned_item_or_404(db, item_id, current_user)
     item.status = "CLEAN"
     db.commit()
     db.refresh(item)
@@ -86,9 +137,7 @@ def mark_dirty(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    item = db.query(ClothingItem).filter(ClothingItem.id == item_id, ClothingItem.user_id == current_user.id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Item not found")
+    item = _owned_item_or_404(db, item_id, current_user)
     item.status = "DIRTY"
     db.commit()
     db.refresh(item)
@@ -111,13 +160,119 @@ def delete_item(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    item = db.query(ClothingItem).filter(ClothingItem.id == item_id, ClothingItem.user_id == current_user.id).first()
+    item = (
+        db.query(ClothingItem)
+        .filter(ClothingItem.id == item_id, ClothingItem.user_id == current_user.id)
+        .with_for_update()
+        .first()
+    )
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
 
+    image_key = item.image_key
     db.delete(item)
     db.commit()
+    # Only after the row is gone: a failed commit must not leave the item pointing at no file.
+    images.delete_image(image_key)
     return {"message": "Item deleted successfully"}
+
+
+@router.post("/{item_id}/image", response_model=ImageUploadResponse)
+def upload_item_image(
+    item_id: int,
+    file: UploadFile = File(..., description="JPEG, PNG or WebP image"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    # Cheap ownership check first, so other users' items cost no image processing. End the read
+    # transaction immediately: nothing below holds a transaction open while it works.
+    _owned_item_or_404(db, item_id, current_user)
+    db.rollback()
+
+    # Slow work happens with no transaction and no row lock: read, decode, re-encode, write.
+    data = images.read_upload(file)
+    encoded, extension = images.normalize_image(data)
+    new_key = images.save_image(encoded, extension)
+
+    try:
+        old_key = _swap_image_key(db, item_id, current_user.id, new_key)
+    except _ItemMissing:
+        images.delete_image(new_key)  # The item was deleted while the upload was processed.
+        raise HTTPException(status_code=404, detail="Item not found") from None
+    except BaseException:
+        images.delete_image(new_key)  # Never referenced, so it is safe to remove.
+        raise
+
+    # The commit succeeded, so nothing references the previous file any more.
+    if old_key and old_key != new_key:
+        images.delete_image(old_key)
+
+    return ImageUploadResponse(item_id=item_id, image_uri=images.image_uri_for(item_id, new_key))
+
+
+@router.get(
+    "/{item_id}/image",
+    response_class=Response,
+    responses={
+        200: {"content": {"image/jpeg": {}, "image/png": {}, "image/webp": {}}, "description": "The image bytes."},
+        304: {"description": "Not modified (matching If-None-Match)."},
+        404: {"description": "Item, image or stored file not found."},
+    },
+)
+def get_item_image(
+    item_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    item = _owned_item_or_404(db, item_id, current_user)
+    key = item.image_key
+    db.rollback()
+    if not key:
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    try:
+        path = images.path_for(key)
+    except ValueError:
+        logger.error("Item %s has an invalid image storage key", item_id)
+        raise HTTPException(status_code=404, detail="Image not found") from None
+
+    # A key's file never changes (replacements get a new key), so the key is a strong ETag.
+    etag = f'"{key.split(".", 1)[0]}"'
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if etag in [tag.strip() for tag in request.headers.get("if-none-match", "").split(",")]:
+        return Response(status_code=304, headers=headers)
+
+    try:
+        # Read fully (stored images are at most 2048 px), so a concurrent replacement that
+        # deletes the file mid-response cannot produce a truncated image.
+        content = path.read_bytes()
+    except FileNotFoundError:
+        logger.warning("Image file for item %s is missing; run the image cleanup command", item_id)
+        raise HTTPException(status_code=404, detail="Image not found") from None
+
+    return Response(content=content, media_type=images.content_type_for(key), headers=headers)
+
+
+@router.delete("/{item_id}/image", status_code=status.HTTP_204_NO_CONTENT)
+def delete_item_image(
+    item_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        old_key = _swap_image_key(db, item_id, current_user.id, None)
+    except _ItemMissing:
+        raise HTTPException(status_code=404, detail="Item not found") from None
+    if not old_key:
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    images.delete_image(old_key)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/outfits")

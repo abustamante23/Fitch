@@ -26,3 +26,6 @@ env/
 *.db
 *.sqlite
 *.sqlite3
+
+# Uploaded images (local development storage)
+data/

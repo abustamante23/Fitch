@@ -27,3 +27,6 @@ local.properties
 .git/
 docs/
 tests/
+
+# Local uploaded images; production images live in the image_data volume
+data/

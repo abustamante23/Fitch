@@ -21,6 +21,10 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("JWT_SECRET_KEY", TEST_JWT_SECRET)
     monkeypatch.setenv("JWT_ALGORITHM", "HS256")
     monkeypatch.setenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60")
+    # Each test gets its own image storage directory; nothing is written into the repository.
+    monkeypatch.setenv("IMAGE_STORAGE_DIR", str(tmp_path / "images"))
+    monkeypatch.delenv("IMAGE_STORAGE_REQUIRE_MOUNT", raising=False)
+    monkeypatch.delenv("MAX_IMAGE_UPLOAD_BYTES", raising=False)
 
     env = os.environ.copy()
     env["DATABASE_URL"] = db_url
@@ -33,8 +37,19 @@ def client(monkeypatch, tmp_path):
         text=True,
     )
 
+    return build_test_client()
+
+
+def build_test_client():
+    """(Re)load the backend from the current environment and return a fresh client.
+
+    Calling it again within a test simulates an API restart against the same database and
+    image directory.
+    """
     import backend.auth as auth_module
     import backend.db as db_module
+    import backend.image_cleanup as image_cleanup_module
+    import backend.images as images_module
     import backend.main as main_module
     import backend.models as models_module
     import backend.routes_auth as routes_auth_module
@@ -45,6 +60,8 @@ def client(monkeypatch, tmp_path):
         db_module,
         models_module,
         auth_module,
+        images_module,
+        image_cleanup_module,
         routes_auth_module,
         routes_items_module,
         routes_outfits_module,

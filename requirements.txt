@@ -8,3 +8,5 @@ argon2-cffi
 PyJWT
 email-validator
 alembic
+python-multipart
+Pillow

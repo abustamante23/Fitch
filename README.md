@@ -115,7 +115,7 @@ Use this for any database that already holds data, including a development datab
 
 **Production / shared environments** (applying migrations):
 1. Back up the database (see above).
-2. Deploy the new code, then run `python -m alembic upgrade head` once, before or as part of starting the API.
+2. Deploy the new code, then run `python -m alembic upgrade head` once, before starting the new API version. With Docker, follow [Run with Docker Compose](#run-with-docker-compose).
 3. Verify with `python -m alembic current` and `python -m alembic check`, then smoke-test `GET /health` and a login.
 4. If the upgrade fails, don't start the new API version; restore from the backup or fix the migration.
 
@@ -130,6 +130,46 @@ Useful endpoints:
 - `http://127.0.0.1:8000/health`
 - `http://127.0.0.1:8000/docs`
 - `http://127.0.0.1:8000/redoc`
+
+## Run with Docker Compose
+
+`compose.yaml` runs two services: `api` (built from the `Dockerfile`, running as a non-root user) and `db` (PostgreSQL 16, data in the `postgres_data` volume). PostgreSQL is not published on any host port, and the API is bound to `127.0.0.1:8000`; put an HTTPS reverse proxy in front of it to expose it publicly.
+
+**1. Create a `.env` next to `compose.yaml`** (it's gitignored and excluded from the image by `.dockerignore`):
+
+```env
+POSTGRES_PASSWORD=<python3 -c "import secrets; print(secrets.token_urlsafe(32))">
+JWT_SECRET_KEY=<python3 -c "import secrets; print(secrets.token_urlsafe(64))">
+```
+
+`POSTGRES_PASSWORD` must contain only URL-safe characters (no `@ : / # ?`), because Compose embeds it in `DATABASE_URL`. `token_urlsafe` output is safe. Compose refuses to start if either variable is missing. On a server, `chmod 600 .env`.
+
+**2. First-time setup:**
+
+```bash
+docker compose build
+docker compose run --rm api alembic upgrade head   # starts db, waits until healthy, creates the schema
+docker compose up -d
+docker compose ps                                   # both services should become "healthy"
+```
+
+**3. Deploying an update.** Migrations are deliberately **not** run when the container starts, so a deploy can never upgrade the database without a backup:
+
+```bash
+git pull
+docker compose build
+docker compose exec -T db pg_dump -U fitch -d fitch --format=custom > backup_$(date +%Y%m%d_%H%M).dump
+docker compose run --rm api alembic upgrade head
+docker compose run --rm api alembic current         # should end with "(head)"
+docker compose up -d
+```
+
+If the upgrade fails, don't run `docker compose up -d`; the previous API container keeps running on the old code. Restore with `docker compose exec -T db pg_restore --clean --if-exists -U fitch -d fitch < backup_file.dump` if needed. Never remove the `postgres_data` volume (`docker compose down -v`) to work around a problem.
+
+**Troubleshooting:**
+- `docker compose logs api`: a `JWTConfigError` means `JWT_SECRET_KEY` is missing or insecure (see [JWT secret configuration](#jwt-secret-configuration)).
+- The `api` health check calls `GET /health` every 30 seconds; `docker compose ps` shows `unhealthy` if it stops responding.
+- Errors about missing tables mean the migrations haven't been run.
 
 ## Authentication
 

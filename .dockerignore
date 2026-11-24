@@ -1,0 +1,29 @@
+# Secrets and local databases
+.env
+.env.*
+*.db
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Android app and build output
+app/
+build/
+.gradle/
+.idea/
+gradle/
+gradlew
+gradlew.bat
+*.gradle.kts
+gradle.properties
+local.properties
+
+# Repository files not needed in the image
+.git/
+docs/
+tests/

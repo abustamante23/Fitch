@@ -1,3 +1,14 @@
+# Fitch backend: FastAPI + PostgreSQL 16.
+#
+# Required variables (set them in a server-side .env next to this file; never commit it):
+#   POSTGRES_PASSWORD  URL-safe characters only, because it is embedded in DATABASE_URL.
+#                      Generate with: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+#   JWT_SECRET_KEY     Generate with: python3 -c "import secrets; print(secrets.token_urlsafe(64))"
+#
+# Migrations are NOT run automatically. Back up the database, then run them explicitly:
+#   docker compose run --rm api alembic upgrade head
+# See README "Run with Docker Compose" for the full procedure.
+
 services:
   db:
     image: postgres:16
@@ -8,28 +19,33 @@ services:
       POSTGRES_DB: fitch
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    # No published ports: PostgreSQL is only reachable from the api service.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U fitch -d fitch"]
       interval: 5s
       timeout: 5s
       retries: 10
-  api:
-     build: .
-     restart: unless-stopped
-     depends_on:
-       db:
-         condition: service_healthy
-     environment:
-       DATABASE_URL: postgresql+psycopg://fitch:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/fitch
-       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY}
-       JWT_ALGORITHM: HS256
-       ACCESS_TOKEN_EXPIRE_MINUTES: 60
-     ports:
-       - "127.0.0.1:8000:8000"
-     command: >
-       sh -c "alembic upgrade head &&
-              exec uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers 1"
 
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://fitch:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/fitch
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY}
+      JWT_ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: "60"
+    # Bound to localhost only; expose it publicly through an HTTPS reverse proxy.
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
 volumes:
   postgres_data:

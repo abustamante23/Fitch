@@ -22,14 +22,20 @@ PowerShell:
 Copy-Item .env.example .env
 ```
 
-3. Configure required env vars in `.env`:
+3. Generate a JWT signing secret and configure the env vars in `.env`:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(64))"
+```
 
 ```env
 DATABASE_URL=sqlite:///./Fitch.db
-JWT_SECRET_KEY=REPLACE_WITH_SECURE_RANDOM_SECRET
+JWT_SECRET_KEY=<paste the generated value here>
 JWT_ALGORITHM=HS256
 ACCESS_TOKEN_EXPIRE_MINUTES=60
 ```
+
+`.env.example` ships with an empty `JWT_SECRET_KEY` on purpose, so the API won't start until you set your own. See [JWT secret configuration](#jwt-secret-configuration) for the rules.
 
 For PostgreSQL, use a Psycopg SQLAlchemy URL:
 
@@ -127,7 +133,33 @@ Useful endpoints:
 
 ## Authentication
 
-Passwords are hashed with Argon2id and only stored as `users.password_hash`.
+Passwords are hashed with Argon2id and only stored as `users.password_hash`. The hash is never returned by any endpoint.
+
+Access tokens are HMAC-signed JWTs with the claims `sub` (user id), `token_type` (`access`) and `exp`. All three are required. Tokens that are expired, unsigned (`alg: none`), signed with a different key or algorithm, or that refer to a deleted user are rejected with `401`.
+
+### JWT secret configuration
+
+| Variable | Required | Rules |
+| --- | --- | --- |
+| `JWT_SECRET_KEY` | Yes | At least 32 bytes for HS256 (48 for HS384, 64 for HS512). No leading or trailing whitespace. Must not be a known placeholder (such as the old `REPLACE_WITH_SECURE_RANDOM_SECRET`) or contain template words like `CHANGE_ME` or `EXAMPLE`. Must not be repetitive. |
+| `JWT_ALGORITHM` | No (default `HS256`) | `HS256`, `HS384` or `HS512` only. `none` and asymmetric algorithms are rejected. |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | No (default `60`) | Whole number from 1 to 10080 (7 days). |
+
+These are checked when `backend.auth` is imported, so `uvicorn backend.main:app` **refuses to start** with an insecure configuration. The error is a `JWTConfigError` explaining what's wrong; it never prints the secret.
+
+Guidelines:
+- Generate the secret with `python -c "import secrets; print(secrets.token_urlsafe(64))"`. Its output only uses URL-safe characters, so it's safe in `.env` files and Docker Compose.
+- Use a different secret in every environment (local, staging, production).
+- Never commit a real secret. `.env` is gitignored; only `.env.example` (with an empty value) is tracked.
+- **Rotating the secret** (for example if it leaks) invalidates every issued token, so all users have to log in again. There's no refresh token.
+- Alembic doesn't import `backend.auth`, so migrations still run without a JWT secret.
+
+### Production / DigitalOcean deployment
+
+- Set `JWT_SECRET_KEY` on the Droplet only: in the server-side `.env` file that Docker Compose reads, or as an environment variable. Don't put it in the `Dockerfile`, `compose.yaml` or the repository, and don't give it a default value (use `${JWT_SECRET_KEY:?Set JWT_SECRET_KEY}` in Compose so a missing value fails immediately).
+- Restrict the server-side `.env` file: `chmod 600 .env`, owned by the deploy user.
+- **Existing deployments must be updated before upgrading:** if a server still uses the old placeholder value or a secret shorter than 32 bytes, the new version won't start. Generate a new secret, set it, then deploy. Existing tokens become invalid, so users log in again.
+- If the API container keeps restarting after a deploy, check `docker compose logs api` for `JWTConfigError`.
 
 ### Register
 
@@ -215,6 +247,14 @@ python -m pytest -q tests/test_api.py
 ```
 
 The tests need `pytest` and `httpx`, which are not in `requirements.txt`: run `pip install pytest httpx` first.
+
+Run authentication security tests (JWT configuration, startup checks, token verification, auth on every protected route):
+
+```bash
+python -m pytest -q tests/test_auth_security.py
+```
+
+The tests generate a random JWT secret for each run, so no signing key is committed. They don't need a `.env` file.
 
 Run migration and schema verification tests:
 

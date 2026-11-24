@@ -36,8 +36,8 @@ services:
       DATABASE_URL: postgresql+psycopg://fitch:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/fitch
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY}
       JWT_ALGORITHM: HS256
-      ACCESS_TOKEN_EXPIRE_MINUTES: "60"
-    # Bound to localhost only; expose it publicly through an HTTPS reverse proxy.
+      ACCESS_TOKEN_EXPIRE_MINUTES: "60" 
+   # Bound to localhost only; expose it publicly through an HTTPS reverse proxy.
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -47,5 +47,22 @@ services:
       retries: 3
       start_period: 15s
 
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
 volumes:
   postgres_data:
+  caddy_data:
+  caddy_config:

@@ -135,16 +135,19 @@ jobs:
 
       - name: The API refuses to start without a mounted image volume
         run: |
-          set -uo pipefail
+          # GitHub runs steps with `bash -e`; this command is expected to fail, so capture its status.
+          set +e
           output=$(docker run --rm \
             -e IMAGE_STORAGE_REQUIRE_MOUNT=true \
             -e JWT_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(64))')" \
             -e DATABASE_URL=sqlite:////tmp/unused.db \
             "$IMAGE_NAME" python -c "import backend.main" 2>&1)
           status=$?
+          set -e
           echo "$output" | tail -n 3
-          test $status -ne 0
-          echo "$output" | grep -q "not a mounted volume"
+          echo "exit status: $status"
+          test "$status" -ne 0
+          grep -q "not a mounted volume" <<< "$output"
 
       - name: Run migrations against the disposable database
         run: docker compose run --rm api alembic upgrade head

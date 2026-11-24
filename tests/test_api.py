@@ -1,5 +1,6 @@
 import importlib
 import os
+import secrets
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -8,13 +9,16 @@ import jwt
 import pytest
 from fastapi.testclient import TestClient
 
+# Generated per test run so no usable signing key is committed to the repository.
+TEST_JWT_SECRET = secrets.token_urlsafe(48)
+
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     db_path = tmp_path / "test.db"
     db_url = f"sqlite:///{db_path}"
     monkeypatch.setenv("DATABASE_URL", db_url)
-    monkeypatch.setenv("JWT_SECRET_KEY", "abcdefghijklmnopqrstuvwxyz123456")
+    monkeypatch.setenv("JWT_SECRET_KEY", TEST_JWT_SECRET)
     monkeypatch.setenv("JWT_ALGORITHM", "HS256")
     monkeypatch.setenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60")
 
@@ -140,7 +144,7 @@ def test_expired_and_tampered_jwt_rejected(client):
 
     expired = jwt.encode(
         {"sub": "1", "token_type": "access", "exp": datetime.now(timezone.utc) - timedelta(minutes=5)},
-        "abcdefghijklmnopqrstuvwxyz123456",
+        TEST_JWT_SECRET,
         algorithm="HS256",
     )
     assert client.get("/auth/me", headers={"Authorization": f"Bearer {expired}"}).status_code == 401

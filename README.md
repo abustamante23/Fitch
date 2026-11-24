@@ -133,7 +133,9 @@ Useful endpoints:
 
 ## Run with Docker Compose
 
-`compose.yaml` runs two services: `api` (built from the `Dockerfile`, running as a non-root user) and `db` (PostgreSQL 16, data in the `postgres_data` volume). PostgreSQL is not published on any host port, and the API is bound to `127.0.0.1:8000`; put an HTTPS reverse proxy in front of it to expose it publicly.
+`compose.yaml` runs three services: `api` (built from the `Dockerfile`, running as a non-root user), `db` (PostgreSQL 16, data in the `postgres_data` volume) and `caddy` (HTTPS for `api.fitch.live`, see `Caddyfile`). PostgreSQL is not published on any host port, and the API is bound to `127.0.0.1:8000`; Caddy exposes it publicly over HTTPS.
+
+Uploaded clothing images are stored in the `image_data` volume, mounted at `/data/images` in the `api` container (see [Wardrobe images](#wardrobe-images)). Compose sets `IMAGE_STORAGE_REQUIRE_MOUNT=true`, so the API refuses to start if that volume is not mounted, rather than silently writing images into the container filesystem where a rebuild would delete them.
 
 **1. Create a `.env` next to `compose.yaml`** (it's gitignored and excluded from the image by `.dockerignore`):
 
@@ -159,12 +161,17 @@ docker compose ps                                   # both services should becom
 git pull
 docker compose build
 docker compose exec -T db pg_dump -U fitch -d fitch --format=custom > backup_$(date +%Y%m%d_%H%M).dump
+docker run --rm -v fitch_image_data:/data:ro -v "$PWD":/backup alpine tar czf /backup/images_$(date +%Y%m%d_%H%M).tar.gz -C /data .
 docker compose run --rm api alembic upgrade head
 docker compose run --rm api alembic current         # should end with "(head)"
 docker compose up -d
 ```
 
-If the upgrade fails, don't run `docker compose up -d`; the previous API container keeps running on the old code. Restore with `docker compose exec -T db pg_restore --clean --if-exists -U fitch -d fitch < backup_file.dump` if needed. Never remove the `postgres_data` volume (`docker compose down -v`) to work around a problem.
+The image volume is named `<project>_image_data`; the project name defaults to the directory name (`fitch` above). Check it with `docker volume ls`.
+
+> **Revision `20261124_0003` permanently deletes data.** It drops the old free-text `clothing_items.image_uri` column, whose values were client-supplied strings (Android device-local paths), not server images. The migration logs how many values it discards. **A downgrade cannot restore them**; only the database backup taken above can. See [Migration `20261124_0003` and data loss](#migration-20261124_0003-and-data-loss).
+
+If the upgrade fails, don't run `docker compose up -d`; the previous API container keeps running on the old code. Restore with `docker compose exec -T db pg_restore --clean --if-exists -U fitch -d fitch < backup_file.dump` if needed. Never remove the `postgres_data` or `image_data` volumes (`docker compose down -v`) to work around a problem.
 
 **Troubleshooting:**
 - `docker compose logs api`: a `JWTConfigError` means `JWT_SECRET_KEY` is missing or insecure (see [JWT secret configuration](#jwt-secret-configuration)).
@@ -267,6 +274,101 @@ Responses:
 - Accessing another user's resources returns `404`.
 - Legacy `clothing_items.user_id IS NULL` records are preserved and not auto-assigned.
 
+## Wardrobe images
+
+Clothing photos are uploaded to the API and stored on the server. They are private: every image request needs the owner's JWT.
+
+### Endpoints
+
+All three require `Authorization: Bearer <token>` and only work on the caller's own items. Another user's item returns `404`, like the other item routes.
+
+| Method & path | Request | Success | Errors |
+| --- | --- | --- | --- |
+| `POST /items/{id}/image` | `multipart/form-data`, form field `file` (JPEG, PNG or WebP) | `200 {"item_id": 42, "image_uri": "/items/42/image?v=3f2a9c1b"}` | `401`; `404` item not found; `409` changed by a concurrent request (retry); `413` too large; `415` not a valid JPEG, PNG or WebP; `422` no `file` field |
+| `GET /items/{id}/image` | (none) | `200` image bytes with `Content-Type` `image/jpeg`, `image/png` or `image/webp`; `304` if `If-None-Match` matches the `ETag` | `401`; `404` item, image or file not found |
+| `DELETE /items/{id}/image` | (none) | `204`; the item is kept and its `image_uri` becomes `null` | `401`; `404` item not found or has no image |
+
+`POST` replaces any existing image. `DELETE /items/{id}` also deletes the item's image file. Every item response (`GET /items`, `POST /items`, `PUT /items/{id}`, `GET /outfits/{id}`) includes `image_uri`, or `null` when the item has no image.
+
+### Requirements for the Android app
+
+- **`image_uri` is a relative URL.** Resolve it against the API base URL, `https://api.fitch.live`: `/items/42/image?v=3f2a9c1b` becomes `https://api.fitch.live/items/42/image?v=3f2a9c1b`.
+- **Image requests must include the user's JWT** (`Authorization: Bearer <token>`), like any other API call. Load images with an authenticated HTTP client, for example Glide with an OkHttp client that adds the header. The value is not a device file path, so `BitmapFactory.decodeFile` won't work.
+- The `v` parameter changes whenever the image is replaced, so cached images never go stale. Treat `image_uri` as opaque and use it exactly as returned.
+- `image_uri` is set only by the server; a value sent in `POST /items` or `PUT /items/{id}` is ignored. To add a photo to a new item, call `POST /items`, then `POST /items/{id}/image` with the returned `id`. If the upload fails, retry only the upload. Editing an item without choosing a new photo needs no image request.
+
+### How images are stored
+
+- **Validation:** the file is decoded with Pillow, and only real JPEG, PNG and WebP images are accepted. The format comes from the content, not the filename or `Content-Type`. Images over 50 megapixels are rejected before decoding.
+- **Size limit:** uploads larger than `MAX_IMAGE_UPLOAD_BYTES` (default 5 MiB) are rejected with `413` while the request is being received, without trusting `Content-Length`.
+- **Normalization:** the EXIF orientation is applied to the pixels, then the image is re-encoded **without metadata**: EXIF (including GPS location), XMP and text chunks are removed; the colour profile is kept. Images larger than 2048 px on the long side are downscaled.
+- **Filenames:** the server names every file `<random UUID>.<jpg|png|webp>`. The uploaded filename is never used or stored. Only names in exactly that format are ever read or deleted, which rules out path traversal.
+- **Database:** `clothing_items.image_key` stores only that filename. Image bytes are never stored in PostgreSQL. `image_uri` is computed from the key for each response.
+- **Location:** files are written to `IMAGE_STORAGE_DIR` (in Docker, the `image_data` volume at `/data/images`). There is no static file route; images are only served through the authenticated endpoint.
+- **Consistency:** a new file is decoded, normalized and fully written (temporary file in the same directory, `fsync`, atomic rename) before any database transaction starts. The transaction then only locks the item row (`SELECT ... FOR UPDATE`), swaps the key and commits. The previous file is deleted only after that commit succeeds, and a new file whose commit fails is deleted immediately. Concurrent uploads to the same item are serialized by the row lock, plus a compare-and-swap that keeps this correct on SQLite: the last commit wins, each replaced file is deleted exactly once, and the referenced file is never deleted.
+
+### Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `IMAGE_STORAGE_DIR` | `./data/images` in the repository (`/data/images` in Docker) | Where image files are stored. Created at startup if missing. |
+| `MAX_IMAGE_UPLOAD_BYTES` | `5242880` (5 MiB) | Maximum upload size, from 1 byte to 50 MiB. |
+| `IMAGE_STORAGE_REQUIRE_MOUNT` | `false` (`true` in Compose) | Refuse to start unless `IMAGE_STORAGE_DIR` is a mounted volume. |
+
+The API refuses to start (`ImageConfigError`) if these are invalid or the directory isn't writable. Caddy has no request body limit by default, so it passes uploads up to the API's limit unchanged. If you add a `request_body` `max_size` to the `Caddyfile`, keep it above `MAX_IMAGE_UPLOAD_BYTES`.
+
+### Migration `20261124_0003` and data loss
+
+This migration replaces the free-text `image_uri` column with `image_key`.
+
+- **Upgrading permanently deletes every existing `image_uri` value.** Those values were strings sent by clients (in practice Android device-local paths such as `/storage/emulated/0/...`), which never referred to a file on the server, so no server image is lost. The migration logs how many values it discards. Take a database backup before upgrading; it's the only copy of those values.
+- **The downgrade cannot restore the original values.** It re-creates `image_uri` and fills it only for items with a server-stored image (`/items/{id}/image?key=<image_key>`); every other row gets `NULL`. Upgrading again reads the key back from that value, so server-stored images survive a downgrade followed by an upgrade. Migrations never touch image files.
+
+### Cleanup command
+
+Normal operation leaves no orphaned files. If the process stops between a database commit and a file delete (a crash or a disk error), files can be left behind. The cleanup command finds and fixes them:
+
+```bash
+docker compose run --rm api python -m backend.image_cleanup                    # dry run: report only
+docker compose run --rm api python -m backend.image_cleanup --delete           # remove orphaned and stale temp files
+docker compose run --rm api python -m backend.image_cleanup --clear-missing    # clear references to missing files
+```
+
+Locally: `python -m backend.image_cleanup [--delete] [--clear-missing] [--min-age-minutes 60]`.
+
+It reports:
+- **Orphaned files:** correctly named image files that no item references.
+- **Stale temporary files:** `.upload-*.tmp` files left by an interrupted upload.
+- **Missing files:** items whose image file doesn't exist. `GET` returns `404` for them; `--clear-missing` sets their `image_uri` back to `null`.
+- **Unrecognized entries:** anything else in the directory. These are only reported, never deleted.
+
+It's a dry run unless `--delete` or `--clear-missing` is given. Files modified within `--min-age-minutes` (default 60) are skipped, so an upload in progress is never removed, and each file is re-checked against the database just before it's deleted. Symlinks are never followed.
+
+Exit codes: `0` nothing left to fix, `1` problems found (or not all fixed), `2` error. That makes it usable from cron, for example weekly:
+
+```cron
+0 4 * * 0  cd /path/to/Fitch && docker compose run --rm api python -m backend.image_cleanup --delete >> /var/log/fitch-image-cleanup.log 2>&1
+```
+
+### Backup and restore
+
+Back up the database and the image volume **together**: the database holds the keys, the volume holds the files. Restoring only one of them leaves broken images (missing files) or orphaned files.
+
+```bash
+# Backup (also part of "Deploying an update" above)
+docker compose exec -T db pg_dump -U fitch -d fitch --format=custom > backup_YYYYMMDD_HHMM.dump
+docker run --rm -v fitch_image_data:/data:ro -v "$PWD":/backup alpine tar czf /backup/images_YYYYMMDD_HHMM.tar.gz -C /data .
+
+# Restore both from the same point in time
+docker compose stop api
+docker compose exec -T db pg_restore --clean --if-exists -U fitch -d fitch < backup_YYYYMMDD_HHMM.dump
+docker run --rm -v fitch_image_data:/data -v "$PWD":/backup alpine sh -c "find /data -mindepth 1 -delete && tar xzf /backup/images_YYYYMMDD_HHMM.tar.gz -C /data && chown -R 10001 /data"
+docker compose start api
+docker compose run --rm api python -m backend.image_cleanup     # should report nothing to fix
+```
+
+Store backups off the Droplet, for example by downloading them or enabling DigitalOcean Droplet backups.
+
 ## Outfit APIs
 
 - Generate recommendations: `GET /items/outfits`
@@ -286,7 +388,7 @@ Run regression tests:
 python -m pytest -q tests/test_api.py
 ```
 
-The tests need `pytest` and `httpx`, which are not in `requirements.txt`: run `pip install pytest httpx` first.
+Install the test dependencies first: `pip install -r requirements-dev.txt` (it includes `requirements.txt`).
 
 Run authentication security tests (JWT configuration, startup checks, token verification, auth on every protected route):
 
@@ -295,6 +397,14 @@ python -m pytest -q tests/test_auth_security.py
 ```
 
 The tests generate a random JWT secret for each run, so no signing key is committed. They don't need a `.env` file.
+
+Run image upload, storage and cleanup tests:
+
+```bash
+python -m pytest -q tests/test_images.py tests/test_image_cleanup.py
+```
+
+They use a temporary image directory per test, so nothing is written to `data/images`. Run everything with `python -m pytest -q`.
 
 Run migration and schema verification tests:
 

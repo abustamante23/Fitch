@@ -12,7 +12,8 @@ class ClothingItemCreate(BaseModel):
     formality: int = 5
     warmth: int = 5
     waterproof: bool = False
-    image_uri: Optional[str] = None
+    # image_uri is not accepted here: images are uploaded with POST /items/{id}/image and the
+    # server computes image_uri. A client-supplied value is ignored like any unknown field.
     notes: Optional[str] = None
     user_id: Optional[int] = None
 
@@ -34,6 +35,13 @@ class ClothingItemRead(BaseModel):
     notes: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ImageUploadResponse(BaseModel):
+    item_id: int
+    # Relative URL, e.g. "/items/42/image?v=3f2a9c1b". Resolve it against the API base URL and
+    # send the user's bearer token when fetching it.
+    image_uri: str
 
 
 class UserCreate(BaseModel):

@@ -36,7 +36,14 @@ services:
       DATABASE_URL: postgresql+psycopg://fitch:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/fitch
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY}
       JWT_ALGORITHM: HS256
-      ACCESS_TOKEN_EXPIRE_MINUTES: "60" 
+      ACCESS_TOKEN_EXPIRE_MINUTES: "60"
+      # Clothing images live in the image_data volume, never in the container filesystem.
+      # The API refuses to start if /data/images is not a mounted volume.
+      IMAGE_STORAGE_DIR: /data/images
+      IMAGE_STORAGE_REQUIRE_MOUNT: "true"
+      MAX_IMAGE_UPLOAD_BYTES: ${MAX_IMAGE_UPLOAD_BYTES:-5242880}
+    volumes:
+      - image_data:/data/images
    # Bound to localhost only; expose it publicly through an HTTPS reverse proxy.
     ports:
       - "127.0.0.1:8000:8000"
@@ -64,5 +71,7 @@ services:
 
 volumes:
   postgres_data:
+  # Uploaded clothing images. Back it up together with the database (README "Wardrobe images").
+  image_data:
   caddy_data:
   caddy_config:

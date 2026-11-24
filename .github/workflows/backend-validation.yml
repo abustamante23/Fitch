@@ -1,0 +1,210 @@
+# Backend validation for pull requests (added for PR #34 / issue #10).
+#
+# Everything here is disposable and runs only on the GitHub-hosted runner:
+# - PostgreSQL 16 is a CI service container with a throwaway password and an empty test database.
+# - The Compose stack uses a unique project name, so its volumes and network are new and are
+#   removed at the end. Credentials are generated per run and masked in the logs.
+# - Only the db and api services are started. Caddy is never started, so nothing requests
+#   certificates for or serves the production domain.
+# - No repository secrets are used, and nothing deploys or connects to the DigitalOcean Droplet.
+
+name: Backend validation
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Test suite (SQLite + PostgreSQL 16)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: fitch_ci
+          POSTGRES_PASSWORD: ci-only-throwaway-password
+          POSTGRES_DB: fitch_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fitch_ci -d fitch_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Points at the disposable service above, never at a real database.
+      TEST_POSTGRES_URL: postgresql+psycopg://fitch_ci:ci-only-throwaway-password@localhost:5432/fitch_test
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12" # Matches the Dockerfile.
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: PostgreSQL migration tests (must all run, none skipped)
+        run: |
+          python -m pytest tests/test_migrations.py -k postgresql -v -rs --junitxml=pg-migrations.xml
+          python .github/scripts/junit_summary.py pg-migrations.xml "PostgreSQL migration tests" \
+            --require-tests 7 --forbid-skips
+
+      - name: Alembic checks on PostgreSQL (upgrade, check, downgrade, re-upgrade)
+        env:
+          DATABASE_URL: ${{ env.TEST_POSTGRES_URL }}
+        run: |
+          set -euo pipefail
+          python -m alembic heads
+          python -m alembic upgrade head
+          current=$(python -m alembic current)
+          echo "$current"
+          echo "$current" | grep -q "20261124_0003 (head)"
+          python -m alembic check
+          python -m alembic downgrade 20261029_0002
+          python -m alembic upgrade head
+          python -m alembic check
+          # Leave the database empty for the full suite, whose PostgreSQL tests require that.
+          python -m alembic downgrade base
+          python - <<'PY'
+          import os
+          import sqlalchemy as sa
+
+          engine = sa.create_engine(os.environ["DATABASE_URL"])
+          with engine.begin() as connection:
+              connection.execute(sa.text("DROP TABLE IF EXISTS alembic_version"))
+          assert sa.inspect(engine).get_table_names() == [], "test database must be empty"
+          PY
+
+      - name: Full backend test suite (with PostgreSQL)
+        run: |
+          set +e
+          python -m pytest -rs --junitxml=full-suite.xml
+          status=$?
+          python .github/scripts/junit_summary.py full-suite.xml "Full backend test suite"
+          exit $status
+
+  docker:
+    name: Docker image and Compose stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      # Unique per run: every volume and network created here is new and private to this run.
+      COMPOSE_PROJECT_NAME: fitch-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install smoke test dependencies
+        run: pip install httpx Pillow
+
+      - name: Create throwaway credentials
+        run: |
+          set -euo pipefail
+          test ! -e .env
+          pg_password=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
+          jwt_secret=$(python -c "import secrets; print(secrets.token_urlsafe(64))")
+          echo "::add-mask::$pg_password"
+          echo "::add-mask::$jwt_secret"
+          printf 'POSTGRES_PASSWORD=%s\nJWT_SECRET_KEY=%s\n' "$pg_password" "$jwt_secret" > .env
+          echo "IMAGE_NAME=${COMPOSE_PROJECT_NAME}-api" >> "$GITHUB_ENV"
+
+      - name: Validate compose.yaml
+        run: docker compose config --quiet
+
+      - name: Build the production image
+        run: |
+          docker compose build api
+          docker image inspect "$IMAGE_NAME" --format 'Built {{.Id}} user={{.Config.User}}'
+
+      - name: The API refuses to start without a mounted image volume
+        run: |
+          # GitHub runs steps with `bash -e`; this command is expected to fail, so capture its status.
+          set +e
+          output=$(docker run --rm \
+            -e IMAGE_STORAGE_REQUIRE_MOUNT=true \
+            -e JWT_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(64))')" \
+            -e DATABASE_URL=sqlite:////tmp/unused.db \
+            "$IMAGE_NAME" python -c "import backend.main" 2>&1)
+          status=$?
+          set -e
+          echo "$output" | tail -n 3
+          echo "exit status: $status"
+          test "$status" -ne 0
+          grep -q "not a mounted volume" <<< "$output"
+
+      - name: Run migrations against the disposable database
+        run: docker compose run --rm api alembic upgrade head
+
+      - name: Start db and api (never caddy)
+        run: |
+          set -euo pipefail
+          docker compose up -d --wait --wait-timeout 180 db api
+          running=$(docker compose ps --services --status running | sort | tr '\n' ' ')
+          echo "Running services: $running"
+          test "$running" = "api db "
+
+      - name: /health returns 200 with IMAGE_STORAGE_REQUIRE_MOUNT=true
+        run: |
+          set -euo pipefail
+          docker compose exec -T api sh -c 'test "$IMAGE_STORAGE_REQUIRE_MOUNT" = true && test "$IMAGE_STORAGE_DIR" = /data/images'
+          docker compose exec -T api python -c "import os, sys; sys.exit(0 if os.path.ismount('/data/images') else 1)"
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/health)
+          echo "/health -> $code"
+          test "$code" = 200
+
+      - name: Upload images (incl. concurrent replacements on PostgreSQL)
+        run: python .github/scripts/compose_smoke.py upload --state "$RUNNER_TEMP/smoke.json"
+
+      - name: Recreate the api container and verify the image persisted
+        run: |
+          set -euo pipefail
+          before=$(docker compose ps -q api)
+          docker compose up -d --force-recreate --no-deps --wait --wait-timeout 120 api
+          after=$(docker compose ps -q api)
+          echo "api container: $before -> $after"
+          test "$before" != "$after"
+          python .github/scripts/compose_smoke.py verify --state "$RUNNER_TEMP/smoke.json"
+
+      - name: Remove all containers (keeping volumes), start again and verify
+        run: |
+          set -euo pipefail
+          docker compose down
+          docker compose up -d --wait --wait-timeout 180 db api
+          python .github/scripts/compose_smoke.py verify --state "$RUNNER_TEMP/smoke.json"
+
+      - name: Isolation check
+        run: |
+          echo "Volumes created by this run:"
+          docker volume ls --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --format '  {{.Name}}'
+          echo "Containers created by this run:"
+          docker ps -a --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --format '  {{.Names}} ({{.Image}})'
+          if docker ps -a --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --format '{{.Names}}' | grep -q caddy; then
+            echo "caddy must not be started in CI"; exit 1
+          fi
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+
+      - name: Tear down disposable stack
+        if: always()
+        run: |
+          docker compose down -v --remove-orphans || true
+          rm -f .env

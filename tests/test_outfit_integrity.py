@@ -28,6 +28,9 @@ from test_images import make_image
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PASSWORD = "Pass1234!"
 WAIT_SECONDS = 30  # upper bound for every synchronization point
+# Server-side bound on every lock wait of the app's PostgreSQL sessions in these tests (shorter
+# than WAIT_SECONDS): a stuck lock fails the request instead of leaving a blocked session behind.
+LOCK_TIMEOUT_MS = 20000
 
 
 def backend(name):
@@ -61,7 +64,10 @@ def pg_url(monkeypatch, tmp_path):
             f"{sorted(existing_tables)}. Refusing to run so existing data is never modified."
         )
 
-    monkeypatch.setenv("DATABASE_URL", url)
+    # Only the app's connections get the lock timeout. Alembic keeps the plain URL: its config
+    # parser rejects the "%" that the encoded option contains.
+    app_url = sa.make_url(url).update_query_dict({"options": f"-c lock_timeout={LOCK_TIMEOUT_MS}"})
+    monkeypatch.setenv("DATABASE_URL", app_url.render_as_string(hide_password=False))
     monkeypatch.setenv("JWT_SECRET_KEY", TEST_JWT_SECRET)
     monkeypatch.setenv("JWT_ALGORITHM", "HS256")
     monkeypatch.setenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60")
@@ -98,6 +104,8 @@ def api(request):
 @pytest.fixture
 def pg_api(pg_url):
     build_test_client()
+    with backend("db").engine.connect() as connection:
+        assert connection.execute(sa.text("SHOW lock_timeout")).scalar_one() == f"{LOCK_TIMEOUT_MS // 1000}s"
     return TestClient(backend("main").app, raise_server_exceptions=False)
 
 
@@ -223,12 +231,14 @@ class Gate:
         self.release = threading.Event()
         self._claimed = False
         self._lock = threading.Lock()
+        self.thread_id = None  # the request thread that was paused
 
     def pause_first(self):
         with self._lock:
             if self._claimed:
                 return
             self._claimed = True
+            self.thread_id = threading.get_ident()
         self.reached.set()
         assert self.release.wait(WAIT_SECONDS), "gate was never released"
 
@@ -262,6 +272,20 @@ def gate_after_statement(fragment):
     sa.event.listen(engine, "after_cursor_execute", after_cursor_execute)
     gate.remove = lambda: sa.event.remove(engine, "after_cursor_execute", after_cursor_execute)
     return gate
+
+
+def hold_after_commit(gate):
+    """Hold the request paused by `gate` right after its transaction commits, until the returned
+    event is set. Returns (event, remove)."""
+    resume = threading.Event()
+    session_factory = backend("db").SessionLocal
+
+    def after_commit(session):
+        if gate.thread_id == threading.get_ident():
+            assert resume.wait(WAIT_SECONDS), "the request was never resumed after its commit"
+
+    sa.event.listen(session_factory, "after_commit", after_commit)
+    return resume, lambda: sa.event.remove(session_factory, "after_commit", after_commit)
 
 
 # --------------------------------------------------------------------------- #
@@ -373,6 +397,24 @@ def test_outfit_crud_still_works_after_item_deletions(api):
 
     assert api.delete(f"/outfits/{outfit}", headers=headers).status_code == 204
     assert listed_outfits(api, headers) == {created.json()["id"]: [b, c]}
+
+
+def test_created_outfit_response_matches_what_was_saved(api):
+    """POST /outfits builds its response before committing; it must equal the stored outfit."""
+    headers = login(api, "owner@example.com")
+    a, b, c = (new_item(api, headers, name) for name in "ABC")
+
+    response = api.post("/outfits", json={"outfit_name": "  Layered  ", "item_ids": [c, a, b]}, headers=headers)
+
+    assert response.status_code == 201, response.text
+    created = response.json()
+    assert set(created) == {"id", "outfit_name", "item_ids", "created_at"}
+    assert created["outfit_name"] == "Layered"
+    assert created["item_ids"] == [c, a, b]
+    assert api.get("/outfits", headers=headers).json() == [created]
+    detail = api.get(f"/outfits/{created['id']}", headers=headers).json()
+    assert {key: detail[key] for key in created} == created
+    assert [item["id"] for item in detail["items"]] == [c, a, b]
 
 
 def test_failed_deletion_rolls_everything_back(api, monkeypatch):
@@ -525,22 +567,7 @@ def test_item_delete_waits_for_rename_then_removes_empty_outfit_pg(pg_api):
     unrelated = new_outfit(pg_api, headers, "Only B", [b])
 
     gate = gate_after_statement("UPDATE outfits SET")  # PATCH has the lock and has renamed
-    patch_thread = {}
-    deletion_done = threading.Event()
-    session_factory = backend("db").SessionLocal
-    original_pause = gate.pause_first
-
-    def pause_and_remember_thread():
-        patch_thread["id"] = threading.get_ident()
-        original_pause()
-
-    gate.pause_first = pause_and_remember_thread
-
-    def after_commit(session):
-        if patch_thread.get("id") == threading.get_ident():
-            assert deletion_done.wait(WAIT_SECONDS), "the item deletion never finished"
-
-    sa.event.listen(session_factory, "after_commit", after_commit)
+    deletion_done, remove_hold = hold_after_commit(gate)
     try:
         t1, r1 = run_in_thread(
             lambda: pg_api.patch(f"/outfits/{outfit}", json={"outfit_name": "Renamed"}, headers=headers)
@@ -557,7 +584,7 @@ def test_item_delete_waits_for_rename_then_removes_empty_outfit_pg(pg_api):
         gate.release.set()
         deletion_done.set()
         gate.remove()
-        sa.event.remove(session_factory, "after_commit", after_commit)
+        remove_hold()
 
     assert renamed.status_code == 200, renamed.text
     assert renamed.json()["outfit_name"] == "Renamed"
@@ -600,6 +627,50 @@ def test_outfit_created_while_item_is_deleted_is_cleaned_up_pg(pg_api):
     state = db_state()
     assert state["outfits"] == {} and state["links"] == []
     assert set(state["items"]) == {b}
+
+
+def test_outfit_created_then_removed_before_response_returns_201_pg(pg_api):
+    """POST /outfits commits; before it returns, the waiting item deletion removes the new
+    (now empty) outfit. The creation succeeded, so the response must be 201 with the outfit as
+    committed, not a 500 from reloading a row that no longer exists."""
+    headers = login(pg_api, "owner@example.com")
+    a, b = new_item(pg_api, headers, "A"), new_item(pg_api, headers, "B")
+    unrelated = new_outfit(pg_api, headers, "Only B", [b])
+
+    gate = gate_after_statement("INSERT INTO outfit_items")  # outfit and link inserted, not committed
+    deletion_done, remove_hold = hold_after_commit(gate)
+    try:
+        t1, r1 = run_in_thread(
+            lambda: pg_api.post("/outfits", json={"outfit_name": "Only A", "item_ids": [a]}, headers=headers)
+        )
+        gate.wait_reached()
+        t2, r2 = run_in_thread(lambda: pg_api.delete(f"/items/{a}", headers=headers))
+        wait_until_blocked_on_lock()  # the deletion waits on the item row the new link references
+        gate.release.set()  # POST commits, then is held right after its commit
+
+        assert finish(t2, r2).status_code == 204  # the deletion ran fully and removed the new outfit
+        deletion_done.set()
+        created = finish(t1, r1)
+    finally:
+        gate.release.set()
+        deletion_done.set()
+        gate.remove()
+        remove_hold()
+
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert body["outfit_name"] == "Only A"
+    assert body["item_ids"] == [a]
+    assert set(body) == {"id", "outfit_name", "item_ids", "created_at"}
+
+    assert outfit_item_ids(pg_api, headers, body["id"]) is None
+    state = db_state()
+    assert set(state["outfits"]) == {unrelated}
+    assert state["links"] == [(unrelated, b, 0)]
+    assert set(state["items"]) == {b}
+    # The API keeps working.
+    assert listed_outfits(pg_api, headers) == {unrelated: [b]}
+    assert new_outfit(pg_api, headers, "New", [b]) > body["id"]
 
 
 def test_outfit_created_while_item_deletion_commits_fails_cleanly_pg(pg_api, monkeypatch):

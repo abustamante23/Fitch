@@ -95,7 +95,7 @@ jobs:
         run: |
           python -m pytest tests/test_outfit_integrity.py -k pg -v -rs --junitxml=pg-outfit-integrity.xml
           python .github/scripts/junit_summary.py pg-outfit-integrity.xml "PostgreSQL outfit integrity tests" \
-            --require-tests 14 --forbid-skips
+            --require-tests 16 --forbid-skips
 
       - name: Full backend test suite (with PostgreSQL)
         run: |

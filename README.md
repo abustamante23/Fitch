@@ -428,12 +428,23 @@ A saved outfit can only contain the owner's own items. Deleting a wardrobe item 
 
 All of this happens in one database transaction together with the item deletion. If any step fails, nothing is changed, and the item's image file is only deleted after the transaction commits.
 
-On PostgreSQL, the deletion locks the item and then the affected outfits (in ascending id order) before removing any links. `DELETE /outfits/{id}` and `PATCH /outfits/{id}` lock their outfit before changing it. So, when requests overlap:
+On PostgreSQL, the deletion locks the item and then the affected outfits (in ascending id order) before removing any links. `DELETE /outfits/{id}` and `PATCH /outfits/{id}` lock their outfit before changing it. `PATCH` and `POST /outfits` build their response before committing, so a deletion that runs right after their commit can't turn a successful request into an error.
 
-- Deleting items from the same outfit at the same time: the deletions run one after the other, so an outfit can't be left empty.
-- An outfit deletion or rename that overlaps an item deletion: it either runs first and succeeds (the item deletion then waits, and still deletes the outfit if it became empty), or runs after the outfit was removed and gets `404`. It never deadlocks or returns `500`. A successful rename returns the outfit as it was committed.
+These overlapping requests are protected, and each is covered by a PostgreSQL test in `tests/test_outfit_integrity.py`:
 
-Known limitation (tracked in #15): if `POST /outfits` with an item runs at the same moment as that item's deletion and the deletion commits first, the outfit creation fails with `500` (a foreign-key error) instead of `404`. Nothing is saved in that case.
+| Overlapping requests | Result |
+| --- | --- |
+| Two item deletions that empty the same outfit | Run one after the other; the outfit is deleted, not left empty |
+| `DELETE /outfits/{id}` after an item deletion removed that outfit | Waits for it, then `404` |
+| Item deletion while `DELETE /outfits/{id}` holds the outfit | Waits for it; both succeed (`204`), no deadlock |
+| `PATCH /outfits/{id}` after an item deletion removed that outfit | Waits for it, then `404` |
+| Item deletion while `PATCH /outfits/{id}` holds the outfit | `PATCH` returns `200` with the outfit as it committed it; the deletion then removes the item and, if it's empty, the outfit |
+| `POST /outfits` commits, then an item deletion empties the new outfit | `POST` returns `201` with the outfit as it committed it; the deletion removes the new outfit |
+| Item deletion commits, then `POST /outfits` with that item | **Known limitation (#15):** `500` (foreign-key error) instead of `404`. Nothing is saved |
+
+Other combinations aren't specifically covered. Known gaps tracked in #15:
+- The `POST /outfits` case in the last table row.
+- `GET /outfits` and `GET /outfits/{id}` read with several queries, so a read that overlaps an item deletion can see a mix of before and after (for example, `item_ids` and `items` that don't match).
 
 Outfits that became empty before this behavior existed are not removed automatically. To check a database for them (read-only):
 

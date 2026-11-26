@@ -55,9 +55,13 @@ def create_outfit(
     for display_order, item_id in enumerate(item_ids):
         db.add(OutfitItem(outfit_id=outfit.id, item_id=item_id, display_order=display_order))
 
+    # Built before the commit: once committed, a concurrent item deletion may remove the new
+    # outfit (if it became empty) before it could be reloaded, which would turn a successful
+    # creation into a 500.
+    db.flush()
+    response = serialize_outfit(outfit, db)
     db.commit()
-    db.refresh(outfit)
-    return serialize_outfit(outfit, db)
+    return response
 
 
 @router.get("", response_model=list[OutfitRead])

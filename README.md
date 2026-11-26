@@ -273,6 +273,43 @@ Responses:
 - Ownership is enforced by `current_user.id`.
 - Accessing another user's resources returns `404`.
 - Legacy `clothing_items.user_id IS NULL` records are preserved and not auto-assigned.
+- The owner is always the authenticated user. A `user_id` sent in `POST /items` or `PUT /items/{id}` is ignored, so an item can't be created for, or moved to, another user.
+
+## Wardrobe items
+
+All item endpoints require `Authorization: Bearer <token>`.
+
+| Method & path | Success | Errors |
+| --- | --- | --- |
+| `POST /items` | `201` with the created item | `401`; `422` invalid body |
+| `GET /items` | `200` list of the caller's items. Optional `?status=CLEAN` or `?status=DIRTY` | `401`; `422` any other `status` value (case-sensitive) |
+| `GET /items/{id}` | `200` with the item | `401`; `404` not found or another user's item |
+| `PUT /items/{id}` | `200` with the updated item | `401`; `404`; `422` invalid body (nothing is changed) |
+| `DELETE /items/{id}` | `204`, empty body. Also deletes the item's image file | `401`; `404` |
+| `POST /items/{id}/clean`, `POST /items/{id}/dirty` | `200` with the item | `401`; `404` |
+| `POST /items/laundry/reset` | `200 {"message": "All items set to CLEAN"}` | `401` |
+
+`POST /items` and `PUT /items/{id}` take the same body:
+
+| Field | Required | Rules |
+| --- | --- | --- |
+| `name` | Yes | Text, 1–100 characters after removing surrounding spaces. Whitespace-only is rejected. |
+| `category` | Yes | `TOP`, `BOTTOM`, `SHOES` or `OUTERWEAR`. Any case is accepted and stored upper-case. Outfit generation currently uses only `TOP`, `BOTTOM` and `SHOES`. |
+| `primary_color` | Yes | Free text, 1–32 characters after removing surrounding spaces, stored as sent (the app sends names such as `Blue`; scoring expects `#RRGGBB`). The color format is being settled in #11. |
+| `pattern` | No (default `SOLID`) | `SOLID`, `STRIPES`, `PLAID`, `GEOMETRIC`, `FLORAL`, `GRAPHIC`, `DOTTED`, `SUBTLE` or `HERRINGBONE`. Any case, stored upper-case. |
+| `formality`, `warmth` | No (default `5`) | JSON integer from 1 to 10. `5.0`, `"5"` and `true` are rejected. |
+| `waterproof` | No (default `false`) | JSON `true` or `false`. `"true"`, `1` and `0` are rejected. |
+| `notes` | No | Text up to 500 characters. Blank becomes `null`. |
+
+Other fields are ignored, including `id`, `status`, `created_at`, `user_id` and `image_uri` (the Android app sends some of them). `status` only changes through the clean/dirty/reset routes. `PUT` replaces the item's fields with the body; a `null` or omitted `notes` keeps the existing notes.
+
+Invalid input returns FastAPI's standard `422` response, with one entry per invalid field:
+
+```json
+{"detail": [{"type": "less_than_equal", "loc": ["body", "formality"], "msg": "Input should be less than or equal to 10", "input": 11, "ctx": {"le": 10}}]}
+```
+
+These rules apply to requests only. Items stored before they existed (for example with a lowercase category) are still returned unchanged, and can be fixed with a valid `PUT`.
 
 ## Wardrobe images
 
@@ -288,7 +325,7 @@ All three require `Authorization: Bearer <token>` and only work on the caller's 
 | `GET /items/{id}/image` | (none) | `200` image bytes with `Content-Type` `image/jpeg`, `image/png` or `image/webp`; `304` if `If-None-Match` matches the `ETag` | `401`; `404` item, image or file not found |
 | `DELETE /items/{id}/image` | (none) | `204`; the item is kept and its `image_uri` becomes `null` | `401`; `404` item not found or has no image |
 
-`POST` replaces any existing image. `DELETE /items/{id}` also deletes the item's image file. Every item response (`GET /items`, `POST /items`, `PUT /items/{id}`, `GET /outfits/{id}`) includes `image_uri`, or `null` when the item has no image.
+`POST` replaces any existing image. `DELETE /items/{id}` also deletes the item's image file. Every item response (`GET /items`, `GET /items/{id}`, `POST /items`, `PUT /items/{id}`, `GET /outfits/{id}`) includes `image_uri`, or `null` when the item has no image.
 
 ### Requirements for the Android app
 
@@ -397,6 +434,12 @@ python -m pytest -q tests/test_auth_security.py
 ```
 
 The tests generate a random JWT secret for each run, so no signing key is committed. They don't need a `.env` file.
+
+Run wardrobe item tests (single-item retrieval, input validation, status filter, ownership, update and delete):
+
+```bash
+python -m pytest -q tests/test_items.py
+```
 
 Run image upload, storage and cleanup tests:
 

@@ -97,7 +97,7 @@ def auth_headers(client, email, password):
 
 def create_item(client, headers, payload):
     response = client.post("/items", json=payload, headers=headers)
-    assert response.status_code == 200, response.text
+    assert response.status_code == 201, response.text
     return response.json()
 
 

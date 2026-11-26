@@ -1,21 +1,50 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import Annotated, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, StrictInt, StringConstraints, field_validator
+
+# Values accepted for new and updated wardrobe items. They are enforced on requests only:
+# ClothingItemRead stays unrestricted so rows stored before validation existed remain readable.
+ItemCategory = Literal["TOP", "BOTTOM", "SHOES", "OUTERWEAR"]
+# The patterns offered by the Android app, plus HERRINGBONE, which the scoring engine also knows.
+ItemPattern = Literal["SOLID", "STRIPES", "PLAID", "GEOMETRIC", "FLORAL", "GRAPHIC", "DOTTED", "SUBTLE", "HERRINGBONE"]
+ItemStatus = Literal["CLEAN", "DIRTY"]
+
+# Formality and warmth use a 1-10 scale (the Android sliders and the scoring engine).
+ItemScale = Annotated[StrictInt, Field(ge=1, le=10)]
 
 
 class ClothingItemCreate(BaseModel):
-    name: str
-    category: str
-    primary_color: str
-    pattern: str = "SOLID"
-    formality: int = 5
-    warmth: int = 5
-    waterproof: bool = False
+    """Request body for POST /items and PUT /items/{id}.
+
+    Unknown fields (the Android app sends id, status, created_at and imageUri) are ignored.
+    """
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    category: ItemCategory
+    # Free text, stored as sent apart from surrounding whitespace: the Android app sends color
+    # names ("Blue") while scoring expects "#RRGGBB". The format is decided in issue #11.
+    primary_color: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
+    pattern: ItemPattern = "SOLID"
+    formality: ItemScale = 5
+    warmth: ItemScale = 5
+    waterproof: StrictBool = False
     # image_uri is not accepted here: images are uploaded with POST /items/{id}/image and the
     # server computes image_uri. A client-supplied value is ignored like any unknown field.
-    notes: Optional[str] = None
+    notes: Optional[Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]] = None
+    # Accepted for compatibility but always ignored: the owner is the authenticated user.
     user_id: Optional[int] = None
+
+    @field_validator("category", "pattern", mode="before")
+    @classmethod
+    def _normalize_choice(cls, value):
+        # " top " and "Top" mean TOP. Non-strings are left for the type check to reject.
+        return value.strip().upper() if isinstance(value, str) else value
+
+    @field_validator("notes", mode="after")
+    @classmethod
+    def _blank_notes_are_none(cls, value):
+        return value or None
 
 
 class ClothingItemRead(BaseModel):

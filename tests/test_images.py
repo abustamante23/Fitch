@@ -300,7 +300,7 @@ def test_upload_to_missing_item_writes_no_file(client):
 def test_client_supplied_image_uri_is_ignored(client):
     headers = user_headers(client)
     created = client.post("/items", json={**ITEM, "image_uri": "../../etc/passwd"}, headers=headers)
-    assert created.status_code == 200
+    assert created.status_code == 201
     assert created.json()["image_uri"] is None
     item_id = created.json()["id"]
 
@@ -357,7 +357,7 @@ def test_deleting_an_item_deletes_its_image(client, owner):
     upload(client, headers, other_item, make_image())
     kept = db_image_key(other_item)
 
-    assert client.delete(f"/items/{item_id}", headers=headers).status_code == 200
+    assert client.delete(f"/items/{item_id}", headers=headers).status_code == 204
     assert stored_files() == [kept]
 
 

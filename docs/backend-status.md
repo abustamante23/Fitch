@@ -8,6 +8,8 @@ This is a documentation-only change; no backend code, migrations or tests were m
 
 > **Update (November 24, 2026, issue #10):** image upload, storage, retrieval, replacement, deletion and cleanup are now implemented. `clothing_items.image_uri` was replaced by `image_key` (migration `20261124_0003`), and the API computes `image_uri`. This resolves D2 and the server side of D3. See README "Wardrobe images". Findings below are otherwise as of the audit date.
 
+> **Update (November 25, 2026, issue #9):** `GET /items/{id}` now exists, and `POST`/`PUT /items` validate their input (name, category, pattern, color length, strict 1-10 integers, strict boolean, notes length), returning `422` for invalid values. `GET /items?status=` only accepts `CLEAN` or `DIRTY`. `POST /items` returns `201` and `DELETE /items/{id}` returns `204` with no body (finding D10 resolved by aligning with the outfit routes). Item routes have regression tests in `tests/test_items.py`. The color format (`primary_color` free text vs. hex for scoring) is deferred to #11. See README "Wardrobe items".
+
 ## How this audit was done
 
 | Method | Detail |

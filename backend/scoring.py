@@ -4,12 +4,14 @@ Outfit scoring system with color harmony, pattern, formality, and recency analys
 from typing import Tuple, List, Dict, Optional
 import colorsys
 from datetime import datetime, timedelta
+from functools import lru_cache
 
 # ==============================================================================
 # COLOR CONVERSION & ANALYSIS
 # ==============================================================================
 
-def hex_to_hsl(hex_color: str) -> Tuple[float, float, float]:
+@lru_cache(maxsize=1024)  # pure function of a short string; called 3 times per combination
+def hex_to_hsl(hex_color: Optional[str]) -> Tuple[float, float, float]:
     """
     Convert hex color (#RRGGBB) to HSL (hue, saturation, lightness).
     
@@ -19,6 +21,8 @@ def hex_to_hsl(hex_color: str) -> Tuple[float, float, float]:
     Returns:
         Tuple of (hue [0-360], saturation [0-1], lightness [0-1])
     """
+    if not hex_color:
+        return (0, 0, 0.5)  # Unknown color (see backend/colors.py): same gray default as below
     hex_color = hex_color.lstrip('#').lower()
     if len(hex_color) != 6:
         return (0, 0, 0.5)  # Default to gray

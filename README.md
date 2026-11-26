@@ -285,7 +285,7 @@ All item endpoints require `Authorization: Bearer <token>`.
 | `GET /items` | `200` list of the caller's items. Optional `?status=CLEAN` or `?status=DIRTY` | `401`; `422` any other `status` value (case-sensitive) |
 | `GET /items/{id}` | `200` with the item | `401`; `404` not found or another user's item |
 | `PUT /items/{id}` | `200` with the updated item | `401`; `404`; `422` invalid body (nothing is changed) |
-| `DELETE /items/{id}` | `204`, empty body. Also deletes the item's image file | `401`; `404` |
+| `DELETE /items/{id}` | `204`, empty body. Also deletes the item's image file, removes the item from saved outfits and deletes outfits left empty (see [Saved outfits and item deletion](#saved-outfits-and-item-deletion)) | `401`; `404` |
 | `POST /items/{id}/clean`, `POST /items/{id}/dirty` | `200` with the item | `401`; `404` |
 | `POST /items/laundry/reset` | `200 {"message": "All items set to CLEAN"}` | `401` |
 
@@ -417,6 +417,34 @@ Store backups off the Droplet, for example by downloading them or enabling Digit
 
 Generated outfits include stable `item_ids` for direct save requests.
 
+### Saved outfits and item deletion
+
+A saved outfit can only contain the owner's own items. Deleting a wardrobe item (`DELETE /items/{id}`) updates the saved outfits that contain it:
+
+- The item is removed from every saved outfit that contains it.
+- The other items in those outfits are kept, in their original order.
+- **A saved outfit left with no items is deleted automatically.** Afterwards it's missing from `GET /outfits`, and `GET`, `PATCH` and `DELETE /outfits/{id}` return `404`. The response to the item deletion is still `204` with an empty body and doesn't list the removed outfits, so clients should reload their outfit list.
+- Outfits that don't contain the item, other wardrobe items and other users' data are not changed.
+
+All of this happens in one database transaction together with the item deletion. If any step fails, nothing is changed, and the item's image file is only deleted after the transaction commits.
+
+On PostgreSQL, the deletion locks the item and then the affected outfits (in ascending id order) before removing any links. `DELETE /outfits/{id}` and `PATCH /outfits/{id}` lock their outfit before changing it. So, when requests overlap:
+
+- Deleting items from the same outfit at the same time: the deletions run one after the other, so an outfit can't be left empty.
+- An outfit deletion or rename that overlaps an item deletion: it either runs first and succeeds (the item deletion then waits, and still deletes the outfit if it became empty), or runs after the outfit was removed and gets `404`. It never deadlocks or returns `500`. A successful rename returns the outfit as it was committed.
+
+Known limitation (tracked in #15): if `POST /outfits` with an item runs at the same moment as that item's deletion and the deletion commits first, the outfit creation fails with `500` (a foreign-key error) instead of `404`. Nothing is saved in that case.
+
+Outfits that became empty before this behavior existed are not removed automatically. To check a database for them (read-only):
+
+```sql
+SELECT o.id, o.user_id, o.outfit_name, o.created_at
+FROM outfits o
+WHERE NOT EXISTS (SELECT 1 FROM outfit_items oi WHERE oi.outfit_id = o.id);
+```
+
+Inspecting production and any cleanup is part of #14.
+
 ## Tests
 
 Run regression tests:
@@ -434,6 +462,12 @@ python -m pytest -q tests/test_auth_security.py
 ```
 
 The tests generate a random JWT secret for each run, so no signing key is committed. They don't need a `.env` file.
+
+Run saved-outfit integrity tests (item deletion policy, rollback, and PostgreSQL concurrency tests that run only with `TEST_POSTGRES_URL`, see below):
+
+```bash
+python -m pytest -q tests/test_outfit_integrity.py
+```
 
 Run wardrobe item tests (single-item retrieval, input validation, status filter, ownership, update and delete):
 

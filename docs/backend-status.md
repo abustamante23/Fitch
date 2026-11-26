@@ -10,6 +10,8 @@ This is a documentation-only change; no backend code, migrations or tests were m
 
 > **Update (November 25, 2026, issue #9):** `GET /items/{id}` now exists, and `POST`/`PUT /items` validate their input (name, category, pattern, color length, strict 1-10 integers, strict boolean, notes length), returning `422` for invalid values. `GET /items?status=` only accepts `CLEAN` or `DIRTY`. `POST /items` returns `201` and `DELETE /items/{id}` returns `204` with no body (finding D10 resolved by aligning with the outfit routes). Item routes have regression tests in `tests/test_items.py`. The color format (`primary_color` free text vs. hex for scoring) is deferred to #11. See README "Wardrobe items".
 
+> **Update (November 26, 2026, issue #12):** finding D1 is resolved. Deleting an item still removes it from saved outfits, keeps the other items in order, and now also deletes outfits left with no items, in the same transaction. On PostgreSQL the affected outfits are locked (ascending id) before their links are removed, and `DELETE` and `PATCH /outfits/{id}` lock their outfit first, so concurrent requests can't leave an empty outfit, deadlock, or fail with `500` (a rename overlapping the removal of its outfit gets `404`). Tests: `tests/test_outfit_integrity.py` (policy and rollback on SQLite and PostgreSQL, concurrency on PostgreSQL; CI requires all 14 PostgreSQL tests to run). Outfits emptied before this change are not removed; README "Saved outfits and item deletion" has a read-only query to find them (production check deferred to #14). The pre-existing `500` when `POST /outfits` races an item deletion is tracked in #15.
+
 ## How this audit was done
 
 | Method | Detail |

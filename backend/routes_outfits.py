@@ -106,7 +106,14 @@ def update_outfit(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    outfit = db.query(Outfit).filter(Outfit.id == outfit_id, Outfit.user_id == current_user.id).first()
+    # Locked like in delete_outfit: a concurrent item deletion that empties and removes this
+    # outfit either finishes first (then this returns 404) or waits until the rename commits.
+    outfit = (
+        db.query(Outfit)
+        .filter(Outfit.id == outfit_id, Outfit.user_id == current_user.id)
+        .with_for_update()
+        .first()
+    )
     if not outfit:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Outfit not found")
 
@@ -114,9 +121,11 @@ def update_outfit(
     if not outfit.outfit_name:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="outfit_name is required")
 
+    # Built while the lock is held: once committed, a waiting item deletion may remove the
+    # outfit immediately, and reloading it after the commit would then fail.
+    response = serialize_outfit(outfit, db)
     db.commit()
-    db.refresh(outfit)
-    return serialize_outfit(outfit, db)
+    return response
 
 
 @router.delete("/{outfit_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -125,7 +134,14 @@ def delete_outfit(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    outfit = db.query(Outfit).filter(Outfit.id == outfit_id, Outfit.user_id == current_user.id).first()
+    # Locked first, like DELETE /items/{id} does, so the two never deadlock and an outfit that
+    # an item deletion just removed is reported as 404.
+    outfit = (
+        db.query(Outfit)
+        .filter(Outfit.id == outfit_id, Outfit.user_id == current_user.id)
+        .with_for_update()
+        .first()
+    )
     if not outfit:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Outfit not found")
 

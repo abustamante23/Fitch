@@ -89,6 +89,14 @@ jobs:
           assert sa.inspect(engine).get_table_names() == [], "test database must be empty"
           PY
 
+      # Row-locking and concurrency tests for saved outfits (#12). They need PostgreSQL and leave
+      # the database empty again for the full suite.
+      - name: PostgreSQL outfit integrity and concurrency tests (must all run, none skipped)
+        run: |
+          python -m pytest tests/test_outfit_integrity.py -k pg -v -rs --junitxml=pg-outfit-integrity.xml
+          python .github/scripts/junit_summary.py pg-outfit-integrity.xml "PostgreSQL outfit integrity tests" \
+            --require-tests 14 --forbid-skips
+
       - name: Full backend test suite (with PostgreSQL)
         run: |
           set +e

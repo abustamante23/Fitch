@@ -282,7 +282,7 @@ All item endpoints require `Authorization: Bearer <token>`.
 | Method & path | Success | Errors |
 | --- | --- | --- |
 | `POST /items` | `201` with the created item | `401`; `422` invalid body |
-| `GET /items` | `200` list of the caller's items. Optional `?status=CLEAN` or `?status=DIRTY` | `401`; `422` any other `status` value (case-sensitive) |
+| `GET /items` | `200` list of the caller's items. Optional `?status=CLEAN` or `?status=DIRTY`. Stored statuses are matched ignoring case and surrounding spaces, so older rows such as `clean` are included, exactly as in outfit generation | `401`; `422` any other `status` value (the parameter itself is case-sensitive) |
 | `GET /items/{id}` | `200` with the item | `401`; `404` not found or another user's item |
 | `PUT /items/{id}` | `200` with the updated item | `401`; `404`; `422` invalid body (nothing is changed) |
 | `DELETE /items/{id}` | `204`, empty body. Also deletes the item's image file, removes the item from saved outfits and deletes outfits left empty (see [Saved outfits and item deletion](#saved-outfits-and-item-deletion)) | `401`; `404` |
@@ -294,8 +294,8 @@ All item endpoints require `Authorization: Bearer <token>`.
 | Field | Required | Rules |
 | --- | --- | --- |
 | `name` | Yes | Text, 1–100 characters after removing surrounding spaces. Whitespace-only is rejected. |
-| `category` | Yes | `TOP`, `BOTTOM`, `SHOES` or `OUTERWEAR`. Any case is accepted and stored upper-case. Outfit generation currently uses only `TOP`, `BOTTOM` and `SHOES`. |
-| `primary_color` | Yes | Free text, 1–32 characters after removing surrounding spaces, stored as sent (the app sends names such as `Blue`; scoring expects `#RRGGBB`). The color format is being settled in #11. |
+| `category` | Yes | `TOP`, `BOTTOM`, `SHOES` or `OUTERWEAR`. Any case is accepted and stored upper-case. Outfit generation uses only `TOP`, `BOTTOM` and `SHOES` (see [Outfit generation](#outfit-generation)). |
+| `primary_color` | Yes | Free text, 1–32 characters after removing surrounding spaces, stored as sent. Outfit scoring understands hex values and a list of color names (the app sends names such as `Blue`); see [Colors](#colors). Other text is accepted but scores as neutral gray. |
 | `pattern` | No (default `SOLID`) | `SOLID`, `STRIPES`, `PLAID`, `GEOMETRIC`, `FLORAL`, `GRAPHIC`, `DOTTED`, `SUBTLE` or `HERRINGBONE`. Any case, stored upper-case. |
 | `formality`, `warmth` | No (default `5`) | JSON integer from 1 to 10. `5.0`, `"5"` and `true` are rejected. |
 | `waterproof` | No (default `false`) | JSON `true` or `false`. `"true"`, `1` and `0` are rejected. |
@@ -408,14 +408,100 @@ Store backups off the Droplet, for example by downloading them or enabling Digit
 
 ## Outfit APIs
 
-- Generate recommendations: `GET /items/outfits`
+- Generate recommendations: `GET /items/outfits` (see [Outfit generation](#outfit-generation))
 - Save outfit: `POST /outfits`
 - List saved outfits: `GET /outfits`
 - Outfit details: `GET /outfits/{id}`
 - Rename outfit: `PATCH /outfits/{id}`
 - Delete outfit: `DELETE /outfits/{id}`
 
-Generated outfits include stable `item_ids` for direct save requests.
+### Outfit generation
+
+`GET /items/outfits` recommends up to 10 outfits from the caller's own wardrobe. It requires `Authorization: Bearer <token>` (`401` without it) and takes no parameters.
+
+**How outfits are built**
+
+- Every outfit is exactly one `TOP`, one `BOTTOM` and one `SHOES` item. `OUTERWEAR` items are valid wardrobe items but are never used in generation.
+- Only the caller's items with status `CLEAN` are used. Dirty items come back after `POST /items/{id}/clean` or `POST /items/laundry/reset`. New items are `CLEAN`, so they're used straight away.
+- Category and status are compared ignoring case and surrounding spaces, so items saved before validation existed (e.g. category `shoes`) are included.
+- Every combination is scored by the existing engine (`backend/scoring.py`): color harmony, pattern harmony, formality alignment and recency.
+  - **Recency currently has no effect.** Nothing sets `last_worn_at`, so every outfit gets the same recency points.
+  - `warmth` and `waterproof` aren't scored.
+  - An older item with no stored `formality` (`NULL`) is scored as `5`, the default for new items. The stored value isn't changed.
+
+**Response:** `200` with a JSON array, best first:
+
+```json
+[
+  {
+    "score": 60.0,
+    "item_ids": [12, 18, 25],
+    "items": [
+      {"id": 12, "name": "White Tee", "category": "TOP", "primary_color": "White",
+       "color_hex": "#FFFFFF", "pattern": "SOLID", "image_uri": "/items/12/image?v=3f2a9c1b"},
+      {"id": 18, "name": "Black Jeans", "category": "BOTTOM", "primary_color": "black",
+       "color_hex": "#000000", "pattern": "SOLID", "image_uri": null},
+      {"id": 25, "name": "Boots", "category": "SHOES", "primary_color": "mauve",
+       "color_hex": null, "pattern": "SOLID", "image_uri": null}
+    ],
+    "top": "White Tee", "bottom": "Black Jeans", "shoes": "Boots",
+    "top_id": 12, "bottom_id": 18, "shoes_id": 25
+  }
+]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `score` | Raw total from the scoring engine. Higher is better. It's a **ranking value**, not a percentage or a rating out of 10, and can be negative. Compare it only with other scores. |
+| `item_ids` | The three item ids, always in `TOP`, `BOTTOM`, `SHOES` order. Send them unchanged to `POST /outfits` to save the outfit. |
+| `items` | The same three items in the same order. **Use the position, not `category`, to tell top, bottom and shoes apart:** `category`, `primary_color` and `pattern` are returned **as stored**, so items saved before validation may have values like `top` or `Shoes`. `color_hex` is the resolved `#RRGGBB`, or `null` if the color isn't recognized. `image_uri` is the same relative URL as on `GET /items` (see [Wardrobe images](#wardrobe-images)), or `null`. |
+| `top`, `bottom`, `shoes`, `top_id`, `bottom_id`, `shoes_id` | Item names and ids, kept from the earlier response format for compatibility. |
+
+- **Images:** `image_uri` values still need the user's bearer token to download. Storage keys and file paths are never returned. Everything comes from one database query, so displaying an outfit needs no extra request per item apart from downloading images.
+- **Ordering:** `score` descending, then `top_id`, `bottom_id` and `shoes_id` ascending. The same wardrobe always returns the same list in the same order.
+- **Limit:** at most 10 outfits. Fewer if there are fewer combinations.
+- **Empty result:** `200 []` when the caller has no clean `TOP`, `BOTTOM` or `SHOES` item, including an empty wardrobe. It's never an error. The client can tell which category is missing from its own `GET /items` data.
+
+**Using it from the app**
+
+- Show the outfits in the returned order.
+- "Regenerate" should move to the next outfit in the list, not request a new list. The same wardrobe gives the same list.
+- Request a new list after the wardrobe changes: items added, edited or deleted, marked clean or dirty, or a laundry reset.
+- Save the outfit on screen with `POST /outfits` and its `item_ids`.
+
+#### Colors
+
+`primary_color` is stored exactly as sent. For scoring and for `color_hex`, it's resolved like this:
+
+- **Hex:** `#RGB` or `#RRGGBB`, any case. Returned as upper-case `#RRGGBB` (`#abc` becomes `#AABBCC`). Six hex digits without `#` (`2F6FED`) are also accepted, as before.
+- **Names**, in any case, with surrounding or repeated spaces ignored and `-` or `_` treated as a space. "grey" is read as "gray" anywhere, so "Light-Grey" means light gray.
+
+| Group | Names (hex) |
+| --- | --- |
+| Neutrals | black `#000000`, white `#FFFFFF`, off white `#FAF9F6`, ivory `#FFFFF0`, cream `#FFFDD0`, beige `#F5F5DC`, tan `#D2B48C`, camel `#C19A6B`, khaki `#C3B091`, brown `#8B4513`, dark brown `#5C4033`, gray `#808080`, light gray `#D3D3D3`, dark gray `#404040`, charcoal `#36454F`, silver `#C0C0C0` |
+| Blues | navy `#000080`, blue `#0000FF`, light blue `#ADD8E6`, sky blue `#87CEEB`, royal blue `#4169E1`, denim `#1560BD`, teal `#008080`, turquoise `#40E0D0` |
+| Greens | green `#008000`, dark green `#006400`, olive `#808000`, mint `#98FF98`, lime `#32CD32` |
+| Yellows and oranges | yellow `#FFFF00`, mustard `#FFDB58`, gold `#FFD700`, orange `#FFA500`, rust `#B7410E`, coral `#FF7F50` |
+| Reds and pinks | red `#FF0000`, burgundy `#800020`, maroon `#800000`, pink `#FFC0CB`, hot pink `#FF69B4` |
+| Purples | purple `#800080`, lavender `#E6E6FA` |
+| Aliases | offwhite → off white, navy blue → navy, baby blue → light blue, wine → burgundy, fuchsia → hot pink |
+
+Anything else, such as an unlisted name like "mauve", a typo, or malformed hex like `#12345`, isn't guessed. It scores as neutral gray (the engine's existing fallback) and has `color_hex: null`. Stored values are never rewritten. The list is in `backend/colors.py`.
+
+#### Performance
+
+Every `TOP` × `BOTTOM` × `SHOES` combination is scored, so the time grows with the product of the three counts. Each item's scoring inputs are read once, color conversions are cached, and only the best 10 are kept (`heapq.nlargest` over a generator) instead of sorting every combination.
+
+Scoring time measured on a development machine (median, same synthetic wardrobes):
+
+| Clean tops × bottoms × shoes | Combinations | Before #11 | Now |
+| --- | --- | --- | --- |
+| 10 × 10 × 5 | 500 | 4 ms | 3 ms |
+| 30 × 30 × 15 | 13,500 | 125 ms | 72 ms |
+| 60 × 60 × 30 | 108,000 | 1.03 s | 0.59 s |
+| 100 × 100 × 50 | 500,000 | 5.0 s | 2.8 s |
+
+Typical wardrobes take milliseconds. Very large ones are still slow, and the API runs one worker (see the `Dockerfile`), so a multi-second generation delays other requests. If that becomes a problem, the next step is limiting the candidates per category before combining them. That would change which outfits are considered, so it needs its own decision.
 
 ### Saved outfits and item deletion
 

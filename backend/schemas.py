@@ -143,12 +143,33 @@ class OutfitDetailResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class GeneratedOutfitItem(BaseModel):
+class GeneratedOutfitPiece(BaseModel):
+    """One wardrobe item of a generated outfit."""
+
+    id: int
+    name: str
+    category: str
+    # As stored (e.g. "Blue"); color_hex is its canonical "#RRGGBB", or null if not recognized.
+    primary_color: str
+    color_hex: Optional[str] = None
+    pattern: Optional[str] = None
+    # Relative URL of the item's image (fetch it with the user's bearer token), or null.
+    image_uri: Optional[str] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class GeneratedOutfit(BaseModel):
+    """One recommendation from GET /items/outfits. Items are always TOP, BOTTOM, SHOES."""
+
+    # Raw total from the scoring engine: higher is better. A ranking value, not a percentage.
+    score: float
+    item_ids: List[int]
+    items: List[GeneratedOutfitPiece]
+    # Fields returned before the response was expanded, kept for compatibility.
     top: str
     bottom: str
     shoes: str
     top_id: int
     bottom_id: int
     shoes_id: int
-    item_ids: List[int]
-    score: Optional[float] = None

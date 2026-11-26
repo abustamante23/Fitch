@@ -2,7 +2,7 @@ import logging
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from . import images
@@ -10,7 +10,7 @@ from .auth import get_current_user
 from .db import SessionLocal
 from .models import ClothingItem, Outfit, OutfitItem, User
 from .outfit_engine import generate_outfits
-from .schemas import ClothingItemCreate, ClothingItemRead, ImageUploadResponse, ItemStatus
+from .schemas import ClothingItemCreate, ClothingItemRead, GeneratedOutfit, ImageUploadResponse, ItemStatus
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +142,9 @@ def list_items(
 ):
     query = db.query(ClothingItem).filter(ClothingItem.user_id == current_user.id)
     if item_status:
-        query = query.filter(ClothingItem.status == item_status)
+        # Stored values are compared ignoring case and surrounding spaces, as in GET /items/outfits,
+        # so rows saved before validation (e.g. "clean") are filtered consistently.
+        query = query.filter(func.upper(func.trim(ClothingItem.status)) == item_status)
     return query.all()
 
 
@@ -318,13 +320,14 @@ def delete_item_image(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.get("/outfits")
+@router.get("/outfits", response_model=List[GeneratedOutfit])
 def get_outfits(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    # One query for the user's clean items; scoring and the response need no further queries.
     items = db.query(ClothingItem).filter(
         ClothingItem.user_id == current_user.id,
-        ClothingItem.status == "CLEAN",
+        func.upper(func.trim(ClothingItem.status)) == "CLEAN",
     ).all()
     return generate_outfits(items)

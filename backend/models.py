@@ -47,7 +47,10 @@ class ClothingItem(Base):
 
     @property
     def color_hex(self):
-        return self.primary_color
+        """Canonical "#RRGGBB" for primary_color (a name or hex), or None if not recognized."""
+        from .colors import resolve_color_hex
+
+        return resolve_color_hex(self.primary_color)
 
     @property
     def image_uri(self):

@@ -142,7 +142,9 @@ def list_items(
 ):
     query = db.query(ClothingItem).filter(ClothingItem.user_id == current_user.id)
     if item_status:
-        query = query.filter(ClothingItem.status == item_status)
+        # Stored values are compared ignoring case and surrounding spaces, as in GET /items/outfits,
+        # so rows saved before validation (e.g. "clean") are filtered consistently.
+        query = query.filter(func.upper(func.trim(ClothingItem.status)) == item_status)
     return query.all()
 
 

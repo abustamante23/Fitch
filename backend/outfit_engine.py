@@ -10,6 +10,9 @@ from .scoring import score_outfit
 # category but is not part of generation.
 GENERATED_CATEGORIES = ("TOP", "BOTTOM", "SHOES")
 MAX_RECOMMENDATIONS = 10
+# Used for scoring when a legacy row has no formality (the column allows NULL); same as the
+# column and request defaults. The stored value is not changed.
+DEFAULT_FORMALITY = 5
 
 
 def _normalized(value):
@@ -21,7 +24,7 @@ def _scoring_input(item):
     return SimpleNamespace(
         color_hex=item.color_hex,
         pattern=item.pattern,
-        formality=item.formality,
+        formality=DEFAULT_FORMALITY if item.formality is None else item.formality,
         last_worn_at=item.last_worn_at,
     )
 

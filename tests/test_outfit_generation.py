@@ -447,3 +447,94 @@ def test_legacy_lowercase_category_and_status_are_included(api):
 
     assert outfit["item_ids"] == [top, bottom, legacy]
     assert outfit["items"][2]["category"] == "shoes", "stored values are returned unchanged"
+
+
+# --------------------------------------------------------------------------- #
+# Legacy rows: status filter consistency (review F01) and null formality (F02)
+# --------------------------------------------------------------------------- #
+
+
+def insert_legacy_item(user_id, name, category, status, formality=5):
+    """Insert a row directly, as data stored before request validation existed."""
+    with backend("db").engine.begin() as connection:
+        connection.execute(
+            sa.text(
+                "INSERT INTO clothing_items (user_id, name, category, primary_color, pattern, formality, warmth, "
+                "waterproof, status, created_at) VALUES (:user_id, :name, :category, 'black', 'SOLID', :formality, "
+                "5, :wp, :status, :created)"
+            ),
+            {"user_id": user_id, "name": name, "category": category, "formality": formality, "wp": False,
+             "status": status, "created": datetime.datetime(2026, 10, 1)},
+        )
+        return connection.execute(sa.text("SELECT max(id) FROM clothing_items")).scalar_one()
+
+
+def user_id(api, headers):
+    return api.get("/auth/me", headers=headers).json()["id"]
+
+
+def listed_ids(api, headers, query=""):
+    response = api.get(f"/items{query}", headers=headers)
+    assert response.status_code == 200, response.text
+    return sorted(item["id"] for item in response.json())
+
+
+def test_status_filter_matches_legacy_status_values(api):
+    headers = login(api, "owner@example.com")
+    other = login(api, "other@example.com")
+    owner_id, other_id = user_id(api, headers), user_id(api, other)
+    clean = [
+        add_item(api, headers, "New top", "TOP"),
+        insert_legacy_item(owner_id, "lower", "TOP", "clean"),
+        insert_legacy_item(owner_id, "mixed", "BOTTOM", "Clean"),
+        insert_legacy_item(owner_id, "padded", "SHOES", "  CLEAN  "),
+    ]
+    dirty = [
+        insert_legacy_item(owner_id, "dirty lower", "TOP", "dirty"),
+        insert_legacy_item(owner_id, "dirty padded", "BOTTOM", " Dirty "),
+    ]
+    insert_legacy_item(other_id, "other clean", "TOP", "clean")
+    insert_legacy_item(other_id, "other dirty", "TOP", "DIRTY")
+
+    assert listed_ids(api, headers, "?status=CLEAN") == sorted(clean)
+    assert listed_ids(api, headers, "?status=DIRTY") == sorted(dirty)
+    assert listed_ids(api, headers) == sorted(clean + dirty)
+    for invalid in ("clean", "Dirty", " CLEAN", "WASHING"):
+        response = api.get("/items", params={"status": invalid}, headers=headers)
+        assert response.status_code == 422, (invalid, response.text)
+
+
+def test_status_filter_and_generation_agree_on_clean_items(api):
+    headers = login(api, "owner@example.com")
+    owner_id = user_id(api, headers)
+    add_item(api, headers, "Top", "TOP")
+    insert_legacy_item(owner_id, "Legacy top", "top", " Clean")
+    insert_legacy_item(owner_id, "Legacy bottom", "Bottom", "clean")
+    insert_legacy_item(owner_id, "Dirty bottom", "BOTTOM", "dirty ")
+    insert_legacy_item(owner_id, "Legacy shoes", "SHOES", "CLEAN ")
+    insert_legacy_item(owner_id, "Null status shoes", "SHOES", None)
+
+    clean_ids = set(listed_ids(api, headers, "?status=CLEAN"))
+    generated_ids = {item_id for outfit in generate(api, headers) for item_id in outfit["item_ids"]}
+
+    assert generated_ids == clean_ids
+    assert len(generate(api, headers)) == 2  # 2 clean tops x 1 clean bottom x 1 clean shoes
+
+
+def test_legacy_null_formality_scores_as_default(api):
+    """A stored NULL formality is scored as the default 5 (it used to raise a TypeError: 500)."""
+    headers = login(api, "owner@example.com")
+    owner_id = user_id(api, headers)
+    top = add_item(api, headers, "Top", "TOP", "black", formality=5)
+    bottom = add_item(api, headers, "Bottom", "BOTTOM", "black", formality=5)
+    legacy = insert_legacy_item(owner_id, "Old shoes", "SHOES", "CLEAN", formality=None)
+    explicit = add_item(api, headers, "Shoes at 5", "SHOES", "black", formality=5)
+
+    response = api.get("/items/outfits", headers=headers)
+
+    assert response.status_code == 200, response.text
+    scores = {tuple(o["item_ids"]): o["score"] for o in response.json()}
+    assert scores[(top, bottom, legacy)] == scores[(top, bottom, explicit)]
+    with backend("db").SessionLocal() as session:
+        stored = session.execute(sa.text("SELECT formality FROM clothing_items WHERE id = :i"), {"i": legacy})
+        assert stored.scalar_one() is None, "the stored value is not rewritten"

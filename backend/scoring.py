@@ -3,7 +3,7 @@ Outfit scoring system with color harmony, pattern, formality, and recency analys
 """
 from typing import Tuple, List, Dict, Optional
 import colorsys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
 # ==============================================================================
@@ -242,7 +242,8 @@ def score_recency(top_last_worn: Optional[datetime],
     Penalty if any item was worn very recently (same day).
     Bonus if items haven't been worn in a while.
     """
-    now = datetime.utcnow()
+    # Naive UTC, like the stored last_worn_at values (datetime.utcnow() is deprecated).
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     score = 0.0
     
     for item_name, last_worn in [("top", top_last_worn), ("bottom", bottom_last_worn), ("shoe", shoe_last_worn)]:

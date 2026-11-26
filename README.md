@@ -282,7 +282,7 @@ All item endpoints require `Authorization: Bearer <token>`.
 | Method & path | Success | Errors |
 | --- | --- | --- |
 | `POST /items` | `201` with the created item | `401`; `422` invalid body |
-| `GET /items` | `200` list of the caller's items. Optional `?status=CLEAN` or `?status=DIRTY` | `401`; `422` any other `status` value (case-sensitive) |
+| `GET /items` | `200` list of the caller's items. Optional `?status=CLEAN` or `?status=DIRTY`. Stored statuses are matched ignoring case and surrounding spaces, so older rows such as `clean` are included, exactly as in outfit generation | `401`; `422` any other `status` value (the parameter itself is case-sensitive) |
 | `GET /items/{id}` | `200` with the item | `401`; `404` not found or another user's item |
 | `PUT /items/{id}` | `200` with the updated item | `401`; `404`; `422` invalid body (nothing is changed) |
 | `DELETE /items/{id}` | `204`, empty body. Also deletes the item's image file, removes the item from saved outfits and deletes outfits left empty (see [Saved outfits and item deletion](#saved-outfits-and-item-deletion)) | `401`; `404` |
@@ -427,6 +427,7 @@ Store backups off the Droplet, for example by downloading them or enabling Digit
 - Every combination is scored by the existing engine (`backend/scoring.py`): color harmony, pattern harmony, formality alignment and recency.
   - **Recency currently has no effect.** Nothing sets `last_worn_at`, so every outfit gets the same recency points.
   - `warmth` and `waterproof` aren't scored.
+  - An older item with no stored `formality` (`NULL`) is scored as `5`, the default for new items. The stored value isn't changed.
 
 **Response:** `200` with a JSON array, best first:
 
@@ -453,7 +454,7 @@ Store backups off the Droplet, for example by downloading them or enabling Digit
 | --- | --- |
 | `score` | Raw total from the scoring engine. Higher is better. It's a **ranking value**, not a percentage or a rating out of 10, and can be negative. Compare it only with other scores. |
 | `item_ids` | The three item ids, always in `TOP`, `BOTTOM`, `SHOES` order. Send them unchanged to `POST /outfits` to save the outfit. |
-| `items` | The same three items in the same order. `category`, `primary_color` and `pattern` are returned **as stored**. `color_hex` is the resolved `#RRGGBB`, or `null` if the color isn't recognized. `image_uri` is the same relative URL as on `GET /items` (see [Wardrobe images](#wardrobe-images)), or `null`. |
+| `items` | The same three items in the same order. **Use the position, not `category`, to tell top, bottom and shoes apart:** `category`, `primary_color` and `pattern` are returned **as stored**, so items saved before validation may have values like `top` or `Shoes`. `color_hex` is the resolved `#RRGGBB`, or `null` if the color isn't recognized. `image_uri` is the same relative URL as on `GET /items` (see [Wardrobe images](#wardrobe-images)), or `null`. |
 | `top`, `bottom`, `shoes`, `top_id`, `bottom_id`, `shoes_id` | Item names and ids, kept from the earlier response format for compatibility. |
 
 - **Images:** `image_uri` values still need the user's bearer token to download. Storage keys and file paths are never returned. Everything comes from one database query, so displaying an outfit needs no extra request per item apart from downloading images.

@@ -1,7 +1,7 @@
 import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
@@ -10,7 +10,7 @@ from .auth import get_current_user
 from .db import SessionLocal
 from .models import ClothingItem, User
 from .outfit_engine import generate_outfits
-from .schemas import ClothingItemCreate, ClothingItemRead, ImageUploadResponse
+from .schemas import ClothingItemCreate, ClothingItemRead, ImageUploadResponse, ItemStatus
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +75,7 @@ def _swap_image_key(db: Session, item_id: int, user_id: int, new_key: Optional[s
     raise HTTPException(status_code=409, detail="The image was changed by another request. Please retry.")
 
 
-@router.post("", response_model=ClothingItemRead)
+@router.post("", response_model=ClothingItemRead, status_code=status.HTTP_201_CREATED)
 def create_item(
     payload: ClothingItemCreate,
     db: Session = Depends(get_db),
@@ -108,14 +108,24 @@ def update_item(
 
 @router.get("", response_model=List[ClothingItemRead])
 def list_items(
-    status: Optional[str] = None,
+    item_status: Optional[ItemStatus] = Query(None, alias="status"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     query = db.query(ClothingItem).filter(ClothingItem.user_id == current_user.id)
-    if status:
-        query = query.filter(ClothingItem.status == status)
+    if item_status:
+        query = query.filter(ClothingItem.status == item_status)
     return query.all()
+
+
+# ":int" makes the route match digits only, so it never captures paths such as /items/outfits.
+@router.get("/{item_id:int}", response_model=ClothingItemRead)
+def get_item(
+    item_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return _owned_item_or_404(db, item_id, current_user)
 
 
 @router.post("/{item_id}/clean", response_model=ClothingItemRead)
@@ -154,7 +164,7 @@ def laundry_reset(
     return {"message": "All items set to CLEAN"}
 
 
-@router.delete("/{item_id}")
+@router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_item(
     item_id: int,
     db: Session = Depends(get_db),
@@ -174,7 +184,7 @@ def delete_item(
     db.commit()
     # Only after the row is gone: a failed commit must not leave the item pointing at no file.
     images.delete_image(image_key)
-    return {"message": "Item deleted successfully"}
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/{item_id}/image", response_model=ImageUploadResponse)

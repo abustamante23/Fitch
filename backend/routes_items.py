@@ -2,13 +2,13 @@ import logging
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from . import images
 from .auth import get_current_user
 from .db import SessionLocal
-from .models import ClothingItem, User
+from .models import ClothingItem, Outfit, OutfitItem, User
 from .outfit_engine import generate_outfits
 from .schemas import ClothingItemCreate, ClothingItemRead, ImageUploadResponse, ItemStatus
 
@@ -34,6 +34,34 @@ def _owned_item_or_404(db: Session, item_id: int, user: User) -> ClothingItem:
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
     return item
+
+
+def _lock_outfits_containing(db: Session, item_id: int) -> List[int]:
+    """Lock the saved outfits that contain the item, in ascending id order, and return their ids.
+
+    Called after the item row is locked and before its outfit links are removed. Concurrent
+    deletions of items from the same outfit then run one after the other, so the emptiness check
+    in ``_delete_empty_outfits`` always sees the other deletion's committed result. The fixed
+    order prevents deadlocks between requests that touch several outfits. (SQLite ignores FOR
+    UPDATE but only allows one writer at a time.)
+    """
+    linked = select(OutfitItem.outfit_id).where(OutfitItem.item_id == item_id)
+    return list(db.scalars(select(Outfit.id).where(Outfit.id.in_(linked)).order_by(Outfit.id).with_for_update()))
+
+
+def _delete_empty_outfits(db: Session, outfit_ids: List[int], user_id: int) -> None:
+    """Delete those of the given outfits that no longer contain any item.
+
+    Only the user's own outfits are considered, so another user's data is never removed.
+    """
+    if not outfit_ids:
+        return
+    has_items = select(OutfitItem.id).where(OutfitItem.outfit_id == Outfit.id).exists()
+    db.execute(
+        delete(Outfit)
+        .where(Outfit.id.in_(outfit_ids), Outfit.user_id == user_id, ~has_items)
+        .execution_options(synchronize_session=False)
+    )
 
 
 class _ItemMissing(Exception):
@@ -180,7 +208,12 @@ def delete_item(
         raise HTTPException(status_code=404, detail="Item not found")
 
     image_key = item.image_key
+    # One transaction: lock the affected outfits, remove the item and its outfit links (ORM
+    # cascade), then remove the outfits that became empty. A failure rolls all of it back.
+    outfit_ids = _lock_outfits_containing(db, item.id)
     db.delete(item)
+    db.flush()
+    _delete_empty_outfits(db, outfit_ids, current_user.id)
     db.commit()
     # Only after the row is gone: a failed commit must not leave the item pointing at no file.
     images.delete_image(image_key)

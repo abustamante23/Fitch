@@ -1,4 +1,5 @@
-# Backend validation for pull requests (added for PR #34 / issue #10).
+# Backend validation for pull requests, pushes to main and manual runs (added for PR #34 / issue #10;
+# push trigger added for issue #14).
 #
 # Everything here is disposable and runs only on the GitHub-hosted runner:
 # - PostgreSQL 16 is a CI service container with a throwaway password and an empty test database.
@@ -13,6 +14,9 @@ name: Backend validation
 on:
   pull_request:
     branches: [main]
+  # Validate every commit that lands on main, including merges.
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -20,7 +24,9 @@ permissions:
 
 concurrency:
   group: backend-validation-${{ github.ref }}
-  cancel-in-progress: true
+  # A new push to a pull request supersedes its previous run. Runs on main are never cancelled,
+  # so every commit on main gets a complete result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   tests:

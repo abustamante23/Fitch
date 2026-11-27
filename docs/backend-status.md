@@ -6,6 +6,8 @@
 
 This is a documentation-only change; no backend code, migrations or tests were modified.
 
+> **How to read this document:** sections 1–10 are the **original audit of November 16, 2026**. They describe the code at that time and use the issue numbering from before the backend issues were renumbered. The dated update notes below record what changed since. For the current state, start with the latest update (#14) and [Current status](#current-status-november-26-2026).
+
 > **Update (November 24, 2026, issue #10):** image upload, storage, retrieval, replacement, deletion and cleanup are now implemented. `clothing_items.image_uri` was replaced by `image_key` (migration `20261124_0003`), and the API computes `image_uri`. This resolves D2 and the server side of D3. See README "Wardrobe images". Findings below are otherwise as of the audit date.
 
 > **Update (November 25, 2026, issue #9):** `GET /items/{id}` now exists, and `POST`/`PUT /items` validate their input (name, category, pattern, color length, strict 1-10 integers, strict boolean, notes length), returning `422` for invalid values. `GET /items?status=` only accepts `CLEAN` or `DIRTY`. `POST /items` returns `201` and `DELETE /items/{id}` returns `204` with no body (finding D10 resolved by aligning with the outfit routes). Item routes have regression tests in `tests/test_items.py`. The color format (`primary_color` free text vs. hex for scoring) is deferred to #11. See README "Wardrobe items".
@@ -13,6 +15,33 @@ This is a documentation-only change; no backend code, migrations or tests were m
 > **Update (November 26, 2026, issue #12):** finding D1 is resolved. Deleting an item still removes it from saved outfits, keeps the other items in order, and now also deletes outfits left with no items, in the same transaction. On PostgreSQL the affected outfits are locked (ascending id) before their links are removed, `DELETE` and `PATCH /outfits/{id}` lock their outfit first, and `PATCH` and `POST /outfits` build their response before committing. The specific overlapping-request cases that are protected and tested are listed in README "Saved outfits and item deletion": two deletions emptying one outfit, outfit delete/rename versus item deletion in both orders, and outfit creation followed by an item deletion that empties it. Tests: `tests/test_outfit_integrity.py` (policy, response contract and rollback on SQLite and PostgreSQL, concurrency on PostgreSQL with a 20 s database lock timeout; CI requires all 16 PostgreSQL tests to run). Not covered and tracked in #15: `POST /outfits` failing with `500` when the item deletion commits first, and `GET /outfits` / `GET /outfits/{id}` seeing a mix of before and after during an item deletion. Outfits emptied before this change are not removed; README "Saved outfits and item deletion" has a read-only query to find them (production check deferred to #14). The pre-existing `500` when `POST /outfits` races an item deletion is tracked in #15.
 
 > **Update (November 26, 2026, issue #11):** `GET /items/outfits` now has a documented response (`response_model`). Each recommendation has the raw `score`, `item_ids` and `items` (id, name, category, stored `primary_color`, resolved `color_hex`, pattern, `image_uri`) in TOP, BOTTOM, SHOES order, plus the original `top`/`bottom`/`shoes` and id fields. Ordering is deterministic (score descending, then top, bottom and shoes id), with at most 10 recommendations; `200 []` when a category has no clean item. Color names (a fixed list plus aliases) and `#RGB` are resolved to hex for scoring (`backend/colors.py`), so colors sent by the app no longer all score as gray; stored values are unchanged and unknown values keep the gray fallback. Category and status are matched ignoring case. Only TOP, BOTTOM and SHOES are used; OUTERWEAR is excluded. Recency has no effect because nothing sets `last_worn_at`. `GET /items?status=` matches stored statuses the same way, so it agrees with generation on which items are clean. An older row with `NULL` formality is scored as 5. Generation is about 1.6 to 1.8 times faster with identical scores (lazy top-10 selection, cached color conversion); time still grows with tops × bottoms × shoes. Tests: `tests/test_outfit_generation.py`. See README "Outfit generation".
+
+> **Update (November 26, 2026, issue #14):** documentation, configuration reference, CI and production records.
+> - **API reference:** every endpoint is now documented in [`docs/api.md`](api.md): 22 operations (21 API routes plus `GET /health`). Each has authentication, status codes, errors, and request and response examples. The JSON examples were captured from a running server and are checked against the Pydantic schemas by `tests/test_docs.py`. The image upload `409` and `413` messages come from the source code and are covered by `tests/test_images.py`; they weren't reproduced against a running server. It also covers the Android contract and an end-to-end `curl` walkthrough that was run unmodified against a local server.
+> - **README:** restructured as the onboarding and operations guide. It covers architecture (from `compose.yaml`), the module map, prerequisites, a tested quickstart, and one environment-variable table (the 9 configuration variables plus the CI-only `SMOKE_BASE_URL` and `COMPOSE_PROJECT_NAME`). It also covers testing, CI, the first DigitalOcean deployment, the release procedure with backups, smoke test and rollback, troubleshooting, and known limitations. Sections that earlier PRs and the FE-04 hand-off link to are kept as short stubs pointing to `docs/api.md`.
+> - **Docs tests:** `tests/test_docs.py` (10 tests) fails if `docs/api.md` misses or invents a route, documents one twice, or has wrong success codes, authentication requirements, or request and response examples that don't match the Pydantic schemas. It also fails if an environment variable used by the code, Compose or `.env.example` is undocumented, or if an internal link or a previously shared README anchor breaks.
+> - **CI:** `.github/workflows/backend-validation.yml` now also runs on every push to `main`. Runs on `main` are no longer cancelled by a newer run; only superseded pull-request runs are.
+> - **`.env.example`:** aligned with the README (`app_user`), with no credentials.
+> - **Production server**, verified by the project owner over SSH: Ubuntu 24.04.5 LTS, 1 vCPU, about 2 GB RAM (1.9 GiB), **no swap**, 48 GB disk (4 GB used and 1.4 GiB memory available at inspection), Docker Engine 29.10.0, Docker Compose v5.8.0, DigitalOcean Cloud Firewall (UFW inactive). The individual Cloud Firewall rules weren't inventoried.
+> - **Production empty-outfit check (inherited from #12): complete.** The project owner ran the read-only query (`BEGIN READ ONLY; SELECT count(*) … WHERE NOT EXISTS (… outfit_items …); COMMIT;`) against the production database `fitch`. Result: **0 empty saved outfits**. No data was changed, and no cleanup or data migration is needed.
+> - **Secrets audit:** the git history was scanned with `detect-secrets` and a supplementary pattern check. The methodology, scope and tool limitations are recorded in the #14 pull request. No unresolved active credential exposures were identified.
+> - **Repository hygiene:** tracked `.gradle/`, `build/` and `local.properties` files are handed to [#38](https://github.com/abustamante23/Fitch/issues/38).
+
+## Current status (November 26, 2026)
+
+| Area | Status |
+| --- | --- |
+| Accounts, JWT security | Complete (#13) |
+| Wardrobe items, validation | Complete (#9) |
+| Images | Complete (#10) |
+| Saved outfits and item deletion | Complete (#12) |
+| Outfit generation API | Complete (#11) |
+| Docker, Compose, Caddy configuration | Complete (#31) |
+| Documentation, CI on `main` | Complete with #14 (this update) |
+| End-to-end validation and release blockers | **Open: #15.** Known defects: the `POST /outfits` race returning `500`, inconsistent outfit reads during item deletion, `500` for legacy rows with `NULL` columns. Also open: the read-only production check for `NULL` columns, and measuring production performance and resource use on the 1-vCPU Droplet |
+| Android integration | Open: FE-01 #19 (production base URL), FE-04 #22 (backend generation), FE-10 #28 (refresh after deletion) |
+| Repository hygiene | Open: #38 |
+| Production deployment | **Not yet updated.** Nobody has verified that production runs the latest reviewed `main`, and the next release is deferred until #15 is done and reviewed |
 
 ## How this audit was done
 
@@ -57,11 +86,11 @@ The backend is **further along than the open issue list suggests**. User account
 | --- | --- |
 | Framework | FastAPI. The app is defined in `backend/main.py` and includes three routers: `routes_auth`, `routes_items`, `routes_outfits`. |
 | ORM / DB | SQLAlchemy (declarative) in `backend/db.py`. `DATABASE_URL` is read from the environment or `.env` (`db.py:9-11`), **falling back silently to `sqlite:///./Fitch.db`** if it isn't set. |
-| Migrations | Alembic. `alembic/env.py:18` takes the URL from `backend.db.DATABASE_URL`. Two revisions: `20261013_0001` (initial schema) → `20261029_0002` (`users.updated_at`). |
+| Migrations | Alembic. `alembic/env.py:18` takes the URL from `backend.db.DATABASE_URL`. Two revisions at the audit: `20261013_0001` (initial schema) → `20261029_0002` (`users.updated_at`). *Since then:* `20261124_0003` (image keys, #10). |
 | Auth | Argon2 password hashing (`argon2-cffi`) and HS256 JWT bearer tokens (`PyJWT`), in `backend/auth.py`. |
 | Generation | `backend/outfit_engine.py` (builds combinations) and `backend/scoring.py` (color, pattern, formality and recency scoring). |
 | Config | `JWT_SECRET_KEY` (required, ≥ 32 bytes, `auth.py:15-19`), `JWT_ALGORITHM` (default HS256), `ACCESS_TOKEN_EXPIRE_MINUTES` (default 60), `DATABASE_URL`. |
-| Not present | CORS middleware, static file serving, file upload handling, Dockerfile/Compose, logging config, rate limiting. |
+| Not present | CORS middleware (correctly absent for a native client), logging config, rate limiting. *At the audit, file upload handling and a Dockerfile/Compose setup were also missing; both now exist: image upload in #10, and `Dockerfile`, `compose.yaml` and `Caddyfile` in #31. There's still no static file route: images are served only through the authenticated endpoint.* |
 | Housekeeping | `backend/_init_.py` is an empty stray file (single underscores), separate from the real `backend/__init__.py`. `routes_items.py:15-20` defines its own `get_db`, duplicating the one in `auth.py:27-32`. `pytest` and `httpx` are needed to run the tests but **aren't in `requirements.txt`**. |
 
 ---

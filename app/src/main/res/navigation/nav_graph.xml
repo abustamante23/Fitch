@@ -34,4 +34,9 @@
         android:name="com.example.fitch.FragAddItem"
         android:label="Add Item" />
 
+    <fragment
+        android:id="@+id/fragOutfitDetail"
+        android:name="com.example.fitch.FragOutfitDetail"
+        android:label="Outfit Detail" />
+
 </navigation>

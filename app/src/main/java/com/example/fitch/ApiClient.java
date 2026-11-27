@@ -10,8 +10,29 @@ import retrofit2.Retrofit;
 import retrofit2.converter.gson.GsonConverterFactory;
 
 public class ApiClient {
-    private static final String BASE_URL = "http://127.0.0.1:8000/";
+    private static final String BASE_URL = BuildConfig.BASE_URL;
     private static Retrofit retrofit = null;
+
+    public static String getBaseUrl() {
+        return BASE_URL;
+    }
+
+    public static String getAbsoluteUrl(String relativeOrAbsoluteUrl) {
+        if (relativeOrAbsoluteUrl == null || relativeOrAbsoluteUrl.isEmpty()) {
+            return "";
+        }
+        if (relativeOrAbsoluteUrl.startsWith("http://") || relativeOrAbsoluteUrl.startsWith("https://")) {
+            return relativeOrAbsoluteUrl;
+        }
+        String baseUrl = getBaseUrl();
+        if (baseUrl.endsWith("/") && relativeOrAbsoluteUrl.startsWith("/")) {
+            return baseUrl + relativeOrAbsoluteUrl.substring(1);
+        } else if (!baseUrl.endsWith("/") && !relativeOrAbsoluteUrl.startsWith("/")) {
+            return baseUrl + "/" + relativeOrAbsoluteUrl;
+        } else {
+            return baseUrl + relativeOrAbsoluteUrl;
+        }
+    }
 
     public static Retrofit getClient() {
         return getClient(null);
@@ -51,5 +72,9 @@ public class ApiClient {
                     .build();
         }
         return retrofit;
+    }
+
+    public static void resetClient() {
+        retrofit = null;
     }
 }

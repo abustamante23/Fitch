@@ -60,6 +60,7 @@ public class FragWardrobe extends Fragment {
                 bundle.putInt("item_formality", item.getFormality());
                 bundle.putInt("item_warmth", item.getWarmth());
                 bundle.putBoolean("item_waterproof", item.isWaterproof());
+                bundle.putString("item_image_uri", item.getImageUri());
 
                 Navigation.findNavController(requireView()).navigate(R.id.navigation_add_item, bundle);
             }

@@ -598,3 +598,53 @@ TEST_POSTGRES_URL=postgresql+psycopg://app_user:password@localhost:5432/fitch_te
 ```
 
 The PostgreSQL tests refuse to run if that database already contains tables, and they leave it empty afterwards. Never point `TEST_POSTGRES_URL` at a development or production database.
+
+## Android Backend Connectivity (FE-01)
+
+The Android application dynamically configures the backend base URL via Gradle `buildConfigField` in `app/build.gradle.kts`, removing any hardcoded URLs from `ApiClient.java`.
+
+### Configurations:
+1. **Live DigitalOcean Backend (Default)**:
+   - Configured automatically to use `https://api.fitch.live/` (hosted on DigitalOcean `107.170.68.36`).
+   - The app connects to the live API out-of-the-box on both emulators and physical devices without running any local terminal scripts.
+2. **Local FastAPI Backend (Android Emulator)**:
+   - If running a local backend on your computer via `uvicorn backend.main:app --reload`, override `baseUrl` when building:
+     ```powershell
+     ./gradlew assembleDebug -PbaseUrl=http://10.0.2.2:8000/
+     ```
+3. **Alternative Local Testing (`adb reverse`)**:
+   - If you prefer using `http://127.0.0.1:8000/` on host machine, run:
+     ```powershell
+     adb -e reverse tcp:8000 tcp:8000
+     ./gradlew assembleDebug -PbaseUrl=http://127.0.0.1:8000/
+     ```
+4. **Physical Android Device (Local Wi-Fi)**:
+   - Start Uvicorn bound to `0.0.0.0` and build with your computer's local IP (e.g. `192.168.1.X`):
+     ```powershell
+     uvicorn backend.main:app --host 0.0.0.0 --port 8000
+     ./gradlew assembleDebug -PbaseUrl=http://192.168.1.X:8000/
+     ```
+5. **Cleartext Traffic Security**:
+   - Cleartext HTTP (`http://`) is strictly prohibited in release builds (`android:usesCleartextTraffic="true"` is scoped exclusively to `src/debug/AndroidManifest.xml`).
+   - Existing JWT authentication interceptors (`Authorization: Bearer <token>`) are preserved across all configurations.
+
+## Camera Integration & Virtual World
+
+The application supports both camera integration methods covered in the course slides (`22_CameraAndSensors.pptx`):
+
+1. **In-App CameraX Capture (`CameraXDialog`)**:
+   - Built using Jetpack CameraX (`androidx.camera:camera-core`, `camera-camera2`, `camera-lifecycle`, `camera-view`).
+   - Features in-app live camera preview (`PreviewView`), front/rear camera lens switching (`ProcessCameraProvider`, `CameraSelector`), and picture capture (`ImageCapture`).
+2. **System Camera App Intent (`MediaStore.ACTION_IMAGE_CAPTURE`)**:
+   - Launches the system camera application via implicit intent and receives captured photo file URIs via `FileProvider`.
+
+### Emulator Virtual Scene (3D Virtual World)
+To display the 3D Virtual World (Virtual Scene) instead of the default emulated green mascot figure in the Android Emulator:
+- In `~/.android/avd/<AVD_NAME>.avd/config.ini`, both front and rear camera options have been set to `virtualscene`:
+  ```ini
+  hw.camera.back=virtualscene
+  hw.camera.front=virtualscene
+  ```
+- In the Android Emulator camera view, hold **Alt** (or **Shift**) and use **WASD** keys to move around the 3D Virtual Scene world.
+
+

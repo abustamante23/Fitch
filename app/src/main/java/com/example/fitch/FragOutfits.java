@@ -38,13 +38,30 @@ public class FragOutfits extends Fragment {
         recyclerView = view.findViewById(R.id.recyclerViewOutfits);
         recyclerView.setLayoutManager(new LinearLayoutManager(getContext()));
 
-        adapter = new AdaptOutfits(outfitList, itemMap, outfit -> {
-            new AlertDialog.Builder(requireContext())
-                    .setTitle("Delete Outfit")
-                    .setMessage("Are you sure you want to delete " + outfit.getOutfitName() + "?")
-                    .setPositiveButton("Delete", (dialog, which) -> deleteOutfitFromBackend(outfit.getId()))
-                    .setNegativeButton("Cancel", null)
-                    .show();
+        adapter = new AdaptOutfits(outfitList, itemMap, new AdaptOutfits.OnOutfitListener() {
+            @Override
+            public void onOutfitClick(OutfitRead outfit) {
+                Bundle bundle = new Bundle();
+                bundle.putInt("outfit_id", outfit.getId());
+                bundle.putString("outfit_name", outfit.getOutfitName());
+                bundle.putString("created_at", outfit.getCreatedAt());
+                if (outfit.getItemIds() != null) {
+                    bundle.putIntegerArrayList("item_ids", new ArrayList<>(outfit.getItemIds()));
+                }
+                if (view != null) {
+                    Navigation.findNavController(view).navigate(R.id.fragOutfitDetail, bundle);
+                }
+            }
+
+            @Override
+            public void onDeleteClick(OutfitRead outfit) {
+                new AlertDialog.Builder(requireContext())
+                        .setTitle("Delete Outfit")
+                        .setMessage("Are you sure you want to delete " + outfit.getOutfitName() + "?")
+                        .setPositiveButton("Delete", (dialog, which) -> deleteOutfitFromBackend(outfit.getId()))
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            }
         });
         recyclerView.setAdapter(adapter);
 

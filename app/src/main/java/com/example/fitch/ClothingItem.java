@@ -1,5 +1,6 @@
 package com.example.fitch;
 
+import com.google.gson.annotations.SerializedName;
 import java.io.Serializable;
 
 public class ClothingItem implements Serializable {
@@ -13,6 +14,8 @@ public class ClothingItem implements Serializable {
     private boolean waterproof;
     private String status;
     private String created_at;
+
+    @SerializedName("image_uri")
     private String imageUri;
 
     // Constructor for creating a new item (sent to backend)

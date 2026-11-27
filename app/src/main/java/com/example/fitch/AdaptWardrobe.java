@@ -36,12 +36,7 @@ public class AdaptWardrobe extends RecyclerView.Adapter<AdaptWardrobe.ViewHolder
         holder.txtName.setText(item.getItemName());
         holder.txtCategory.setText(item.getCategory());
 
-        if (item.getImageUri() != null && !item.getImageUri().isEmpty()) {
-            android.graphics.Bitmap bitmap = android.graphics.BitmapFactory.decodeFile(item.getImageUri());
-            holder.imgItem.setImageBitmap(bitmap);
-        } else {
-            holder.imgItem.setImageResource(R.mipmap.camera_icon);
-        }
+        ImageLoader.loadImage(holder.itemView.getContext(), item.getImageUri(), holder.imgItem, R.mipmap.camera_icon);
 
         holder.btnEdit.setOnClickListener(v -> {
             if (listener != null) {

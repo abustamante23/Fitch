@@ -369,16 +369,7 @@ public class FragGenerate extends Fragment {
             tvName.setText(item.getItemName());
             tvCat.setText(item.getCategory());
 
-            if (item.getImageUri() != null && !item.getImageUri().isEmpty()) {
-                try {
-                    Bitmap bmp = BitmapFactory.decodeFile(item.getImageUri());
-                    if (bmp != null) {
-                        imgIcon.setImageBitmap(bmp);
-                    }
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
-            }
+            ImageLoader.loadImage(getContext(), item.getImageUri(), imgIcon, R.mipmap.camera_icon);
 
             // Visual highlight if selected
             boolean isSelected = selectedItemIds.contains(item.getId());

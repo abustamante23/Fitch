@@ -239,20 +239,28 @@ class Smoke:
             self.ok(f"removed {len(items)} leftover smoke-test item(s)")
 
     def cleanup(self):
-        """Delete whatever this run created and still exists. Returns a list of problems."""
+        """Delete whatever this run created and still exists. Returns a list of problems.
+
+        Never raises: every request is attempted independently, and each failure (HTTP status,
+        connection error, anything else) is recorded and the remaining deletions still run.
+        Messages contain only paths, statuses and error text, never credentials or tokens.
+        """
         problems = []
         try:
             token = self.login(self.a, "A (cleanup)")
-        except Exception as exc:  # report, never raise from cleanup
-            return [f"cleanup login failed: {exc}"]
-        for item_id in self.items:
-            status = self.api.request("DELETE", f"/items/{item_id}", token=token).status
-            if status not in (204, 404):
-                problems.append(f"cleanup: DELETE /items/{item_id} returned HTTP {status}")
+        except Exception as exc:  # noqa: BLE001 - report, never raise from cleanup
+            return [f"cleanup: login failed ({type(exc).__name__}: {exc}); created data may remain"]
+        targets = [f"/items/{item_id}" for item_id in self.items]
         if self.outfit is not None:
-            status = self.api.request("DELETE", f"/outfits/{self.outfit}", token=token).status
+            targets.append(f"/outfits/{self.outfit}")
+        for path in targets:
+            try:
+                status = self.api.request("DELETE", path, token=token).status
+            except Exception as exc:  # noqa: BLE001 - record and continue with the next one
+                problems.append(f"cleanup: DELETE {path} failed ({type(exc).__name__}: {exc})")
+                continue
             if status not in (204, 404):
-                problems.append(f"cleanup: DELETE /outfits/{self.outfit} returned HTTP {status}")
+                problems.append(f"cleanup: DELETE {path} returned HTTP {status}")
         return problems
 
 
@@ -293,27 +301,38 @@ def main(argv=None, out=print, err=None):
     except (ValueError, EOFError) as exc:
         err(f"ERROR {exc}")
         return 2
-    try:
-        if args.register:
+    if args.register:
+        try:
             register(api, accounts, out)
             return 0
-        smoke = Smoke(api, accounts[0], accounts[1], out)
-        try:
-            smoke.run()
-        finally:
-            problems = smoke.cleanup()
-            for problem in problems:
-                err(f"FAIL  {problem}")
-        if problems:
+        except SmokeFailure as exc:
+            err(f"FAIL  {exc}")
             return 1
-        out(f"PASS  all smoke checks against {args.base_url}")
-        return 0
+        except (urllib.error.URLError, OSError) as exc:
+            err(f"ERROR cannot reach {args.base_url}: {exc}")
+            return 2
+
+    smoke = Smoke(api, accounts[0], accounts[1], out)
+    failure, code = None, 0
+    try:
+        smoke.run()
     except SmokeFailure as exc:
-        err(f"FAIL  {exc}")
-        return 1
+        failure, code = f"FAIL  {exc}", 1
     except (urllib.error.URLError, OSError) as exc:
-        err(f"ERROR cannot reach {args.base_url}: {exc}")
-        return 2
+        failure, code = f"ERROR cannot reach {args.base_url}: {exc}", 2
+    except Exception as exc:  # noqa: BLE001 - e.g. an unexpected response body; cleanup must still run
+        failure, code = f"ERROR unexpected {type(exc).__name__}: {exc}", 2
+    problems = smoke.cleanup()  # always runs, never raises
+    if failure:
+        err(failure)  # the original failure is reported first, before any cleanup problems
+    for problem in problems:
+        err(f"FAIL  {problem}")
+    if failure:
+        return code
+    if problems:
+        return 1  # the checks passed, but the run isn't clean: no PASS
+    out(f"PASS  all smoke checks against {args.base_url}")
+    return 0
 
 
 if __name__ == "__main__":

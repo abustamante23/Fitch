@@ -144,6 +144,75 @@ def test_cross_user_access_regression_is_detected(smoke, accounts, monkeypatch):
     assert "user B downloading user A's image: expected HTTP 404, got HTTP 200" in output
 
 
+def simulate_cleanup_connection_failure(smoke, monkeypatch, should_fail):
+    """During cleanup only, make the DELETE requests selected by should_fail(path) raise a
+    connection error, as a dropped connection would. Returns the list of attempted DELETEs."""
+    state = {"cleanup": False, "deletes": []}
+    original_cleanup, original_request = smoke.Smoke.cleanup, smoke.Api.request
+
+    def tracking_cleanup(self):
+        state["cleanup"] = True
+        return original_cleanup(self)
+
+    def flaky_request(self, method, path, token=None, json_body=None, files=None):
+        if state["cleanup"] and method == "DELETE":
+            state["deletes"].append(path)
+            if should_fail(path):
+                raise smoke.urllib.error.URLError("simulated connection failure")
+        return original_request(self, method, path, token=token, json_body=json_body, files=files)
+
+    monkeypatch.setattr(smoke.Smoke, "cleanup", tracking_cleanup)
+    monkeypatch.setattr(smoke.Api, "request", flaky_request)
+    return state
+
+
+def test_cleanup_request_failure_keeps_original_failure_and_continues(smoke, accounts, monkeypatch):
+    """A check fails while the items and outfit exist; then the first cleanup DELETE drops its
+    connection. The original failure stays visible and first, the cleanup failure is reported,
+    the remaining deletions still run, and the exit code is non-zero."""
+    original_equal = smoke.expect_equal
+
+    def wrong_expectation(actual, expected, what):
+        if what == "saved outfit: item_ids":
+            expected = list(reversed(expected))
+        return original_equal(actual, expected, what)
+
+    monkeypatch.setattr(smoke, "expect_equal", wrong_expectation)
+    first_item = {}
+
+    def fail_first_item_delete(path):
+        if path.startswith("/items/") and not first_item:
+            first_item["path"] = path
+            return True
+        return False
+
+    state = simulate_cleanup_connection_failure(smoke, monkeypatch, fail_first_item_delete)
+    code, output = run(smoke, accounts)
+
+    assert code == 1, output
+    lines = output.splitlines()
+    original = next(i for i, line in enumerate(lines) if "saved outfit: item_ids: expected" in line)
+    cleanup = next(i for i, line in enumerate(lines) if f"cleanup: DELETE {first_item['path']} failed (URLError" in line)
+    assert original < cleanup, "the original failure must be reported before the cleanup failure"
+    assert "PASS" not in output
+    assert len(state["deletes"]) == 4, f"all 3 items and the outfit must be attempted: {state['deletes']}"
+    items, outfits = account_a_data(smoke, accounts)
+    assert [f"/items/{item['id']}" for item in items] == [first_item["path"]], "only the failed deletion remains"
+    assert outfits == [], "the outfit was still deleted after the failed item deletion"
+    assert "eyJ" not in output and ACCOUNT_A[1] not in output, "no tokens or passwords in the output"
+
+
+def test_cleanup_failure_after_passing_checks_prevents_pass(smoke, accounts, monkeypatch):
+    state = simulate_cleanup_connection_failure(smoke, monkeypatch, lambda path: path.startswith("/outfits/"))
+    code, output = run(smoke, accounts)
+
+    assert code == 1, output
+    assert "PASS" not in output
+    assert "cleanup: DELETE /outfits/" in output and "failed (URLError" in output
+    assert len(state["deletes"]) == 4, state["deletes"]  # 3 items (already gone: 404) and the outfit
+    assert account_a_data(smoke, accounts) == ([], []), "the checks had already deleted everything"
+
+
 def test_leftovers_from_an_interrupted_run_are_removed(smoke, accounts):
     api = smoke.Api(accounts)
     token = api.request("POST", "/auth/login", json_body={"email": ACCOUNT_A[0], "password": ACCOUNT_A[1]}).json()["access_token"]

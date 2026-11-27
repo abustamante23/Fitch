@@ -647,6 +647,7 @@ bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
+[ "$CONFIG_MATCHES_RUNNING" = yes ] || fail "the running api's configuration doesn't match this checkout: resolve it first (see Identify the running deployment)"
 ROLLBACK_IMAGE="fitch-api-rollback:$(basename "$RELEASE_DIR")"
 docker tag "$RUNNING_IMAGE_ID" "$ROLLBACK_IMAGE"
 [ "$(docker image inspect --format '{{ .Id }}' "$ROLLBACK_IMAGE")" = "$RUNNING_IMAGE_ID" ] \
@@ -674,12 +675,16 @@ docker compose build api
 SERVICE_IMAGE=$(docker compose config --images | grep -- '-api$') || fail "cannot determine the api image name"
 NEW_IMAGE_ID=$(docker image inspect --format '{{ .Id }}' "$SERVICE_IMAGE")
 [ "$NEW_IMAGE_ID" != "$RUNNING_IMAGE_ID" ] || fail "the build produced the running image; nothing to release"
+mkdir "$RELEASE_DIR/release-config"                  # the new release's configuration, kept apart from running-config/
+cp compose.yaml Caddyfile "$RELEASE_DIR/release-config/"
 { echo "RELEASE_COMMIT=$RELEASE_COMMIT"; echo "SERVICE_IMAGE=$SERVICE_IMAGE"; echo "NEW_IMAGE_ID=$NEW_IMAGE_ID"; } >> "$RELEASE_DIR/deployment.env"
 echo "built $SERVICE_IMAGE -> $NEW_IMAGE_ID"
 EOF
 ```
 
 **If the build fails, nothing has changed:** the old version is still serving. Put the checkout back with `git checkout --detach <CHECKOUT_COMMIT from deployment.env>`, then investigate.
+
+From here, `compose.yaml` and `Caddyfile` in the checkout belong to the **new** release. The running deployment's configuration is in `running-config/`, which is what the backup stores.
 
 #### 4. Start maintenance
 
@@ -749,15 +754,29 @@ Then run the [production smoke test](#production-smoke-test). **Any failure here
 | --- | --- | --- |
 | Steps 1–3 (before maintenance) | Nothing changed; the old version is serving | Put the checkout back (`git checkout --detach $CHECKOUT_COMMIT`), investigate, start again later |
 | Step 4 or 5 (stopping writers, backup) | API stopped; **database not migrated** | Fix the problem and retry the backup, or abandon the release: `git checkout --detach $CHECKOUT_COMMIT`, `docker compose start api` (restarts the old, stopped container and its old image), restore the cron entries, then run the health check and smoke test |
-| Step 6 or 7 (migrations) | API stopped; database state **uncertain** | **Keep the API offline.** Compare `alembic current` with `DB_REVISION` in `deployment.env`. **Same revision:** the transaction rolled back, so you may abandon the release as in the previous row. **Different revision:** some or all migrations were applied. Either fix forward (only if all of them were applied and step 7 passes), or [restore the backup](#restore) and then [roll back the application](#roll-back-the-application). Never start the old version on a migrated schema |
-| Step 8 or 9 (new version unhealthy, smoke test failed) | New version may be running | Stop it: `docker compose stop api`. **No migration in this release** (revision unchanged): [roll back the application](#roll-back-the-application). **The release migrated:** read that migration's notes. Unless they explicitly say the old version works with the new schema, [restore the backup](#restore) first, then roll back the application |
+| Step 6 or 7 (migrations) | API stopped; database state **uncertain** | **Keep the API offline.** Collect evidence: the error and whether the transaction rolled back (`$RELEASE_DIR/migrate.log`); `alembic current` compared with `DB_REVISION`; table sizes compared with the backup (see below). **An unchanged revision is supporting evidence, not proof** that nothing changed. **Fix forward** only if every migration was applied and step 7 passes. Otherwise run [Roll back the application](#roll-back-the-application): it starts the previous version **only if** the revision is unchanged **and** the previous image's own checks pass against the current database (schema check, image references). **If any check fails, or the evidence is unclear, keep the API offline, [restore the backup](#restore) (failed-release rollback) and then roll back the application.** Never start the old version on a schema it doesn't match |
+| Step 8 or 9 (new version unhealthy, smoke test failed) | New version may be running | Stop it: `docker compose stop api`. **No migration in this release** (revision unchanged): [roll back the application](#roll-back-the-application); its checks decide whether the previous version may start. **The release migrated:** read that migration's notes. Unless they explicitly say the old version works with the new schema, [restore the backup](#restore) first, then roll back the application |
 | Out of memory or disk at any point | Depends on the step | Stop, free resources, then use the row for that step |
 
 A matching Alembic revision only says which migrations ran, not that every data change was reversible. If any step reports something unexpected, stay offline and restore the backup.
 
+**Table sizes after a failed migration**, compared with the backup taken in step 5 (nothing may have written since: the API is still stopped):
+
+```bash
+bash -euo pipefail <<'EOF'
+cd ~/Fitch
+NOW=$(docker compose exec -T db psql -U fitch -d fitch -Atc "SELECT 'count_users=' || count(*) FROM users
+  UNION ALL SELECT 'count_clothing_items=' || count(*) FROM clothing_items
+  UNION ALL SELECT 'count_outfits=' || count(*) FROM outfits UNION ALL SELECT 'count_outfit_items=' || count(*) FROM outfit_items")
+if [ "$NOW" = "$(grep '^count_' "$RELEASE_DIR/backup/MANIFEST")" ]; then echo "table sizes unchanged"; else echo "STOP: table sizes differ from the backup: restore it" >&2; exit 1; fi
+EOF
+```
+
+Unchanged sizes are, again, only evidence. The rollback's schema check and image-reference check must also pass.
+
 ### Roll back the application
 
-Switches the API back to the image recorded in step 2. **Only after any needed [database and image restore](#restore) has completed and been verified.**
+Switches the API back to the image recorded in step 2, using the configuration it ran with. **If a [restore](#restore) is needed, it must have completed and passed its checks first.** The block verifies everything **with the rollback image itself** and starts the API only if every check passes. If it stops, the API stays offline.
 
 ```bash
 bash -euo pipefail <<'EOF'
@@ -767,12 +786,22 @@ source "$RELEASE_DIR/deployment.env"
 [ -n "${ROLLBACK_IMAGE:-}" ] || fail "no rollback image recorded"
 [ "$(docker image inspect --format '{{ .Id }}' "$ROLLBACK_IMAGE")" = "$RUNNING_IMAGE_ID" ] || fail "rollback image missing or changed"
 docker compose stop api
-git checkout --detach "$CHECKOUT_COMMIT"            # the configuration that ran with that image
+# 1. The configuration the previous version ran with
+git checkout --detach "$CHECKOUT_COMMIT"
+[ "$(docker compose config --hash api | awk '{ print $2 }')" = "$RUNNING_CONFIG_HASH" ] \
+  || fail "this checkout's compose configuration isn't the one the previous version ran with: compare with $RELEASE_DIR/running-config/"
+# 2. The previous image, under the name Compose uses for the api service
 SERVICE_IMAGE=$(docker compose config --images | grep -- '-api$') || fail "cannot determine the api image name"
 docker tag "$ROLLBACK_IMAGE" "$SERVICE_IMAGE"
 [ "$(docker image inspect --format '{{ .Id }}' "$SERVICE_IMAGE")" = "$RUNNING_IMAGE_ID" ] || fail "retag failed"
+# 3. The database must be at the revision the previous version ran with...
 CURRENT=$(docker compose exec -T db psql -U fitch -d fitch -Atc 'SELECT version_num FROM alembic_version')
-[ "$CURRENT" = "$DB_REVISION" ] || fail "database is at $CURRENT, the old version expects $DB_REVISION: restore first"
+[ "$CURRENT" = "$DB_REVISION" ] || fail "database is at $CURRENT, the previous version expects $DB_REVISION: restore first"
+# 4. ...and pass the previous image's own checks (these run the rollback image, which is now tagged)
+docker compose run --rm --no-deps api alembic current | grep '(head)' > /dev/null || fail "the database isn't at the previous version's head revision"
+docker compose run --rm --no-deps api alembic check || fail "the schema doesn't match the previous version's models: restore the backup"
+docker compose run --rm --no-deps api python -m backend.image_cleanup || fail "image references and files don't match: investigate or restore"
+# 5. Only now start it
 docker compose up -d --no-build --wait --wait-timeout 180 api
 EOF
 ```
@@ -784,7 +813,7 @@ Then run the [health check and smoke test](#9-health-check-and-smoke-test), and 
 `scripts/smoke_test.py` checks a deployed API end to end. It uses only the Python standard library.
 - **Pass/fail:** every check asserts the exact HTTP status and the returned data, and the script exits non-zero on the first mismatch.
 - **What it covers:** health; authentication with and without a token; the identity of both accounts; item creation, update and read-back; the clean-item list; image upload, plus download by the owner (`200`), without a token (`401`) and by the other user (`404`); generation returning exactly the created outfit; saving and reading the outfit; cross-user `404`s; and deletion integrity (the outfit keeps its remaining items, the image is removed, and the outfit is removed with its last item).
-- **Data:** it creates and deletes only its own data. Item and outfit names start with `smoke-test`. Cleanup runs even after a failure.
+- **Data:** it creates and deletes only its own data. Item and outfit names start with `smoke-test`. Cleanup runs even after a failure: each deletion is attempted separately, and a failed one (including a dropped connection) is reported after the original failure, without stopping the rest. Any cleanup problem means no `PASS`.
 - **Exit codes:** `0` passed, `1` a check failed, `2` configuration or connection error.
 - **TLS:** certificates are always verified.
 
@@ -852,6 +881,15 @@ for VOLUME in "$IMAGE_VOLUME" "$DB_VOLUME"; do
 done
 DB_REVISION=$(docker compose exec -T db psql -U fitch -d fitch -Atc 'SELECT version_num FROM alembic_version')
 [ -n "$DB_REVISION" ] || fail "cannot read the database revision"
+# The running configuration, captured before anything is checked out (compose.yaml and the
+# bind-mounted Caddyfile), and whether this checkout's compose configuration is the one the
+# running api container was created from (Compose's config hash).
+git diff --quiet HEAD -- compose.yaml Caddyfile || fail "compose.yaml or Caddyfile has uncommitted local changes: record and resolve them first"
+mkdir -p "$RELEASE_DIR/running-config"
+cp compose.yaml Caddyfile "$RELEASE_DIR/running-config/"
+RUNNING_CONFIG_HASH=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.config-hash" }}' "$API")
+CHECKOUT_CONFIG_HASH=$(docker compose config --hash api | awk '{ print $2 }')
+if [ -n "$RUNNING_CONFIG_HASH" ] && [ "$RUNNING_CONFIG_HASH" = "$CHECKOUT_CONFIG_HASH" ]; then CONFIG_MATCHES_RUNNING=yes; else CONFIG_MATCHES_RUNNING=no; fi
 cat > "$RELEASE_DIR/deployment.env" <<STATE
 PROJECT=$PROJECT
 RUNNING_IMAGE_ID=$RUNNING_IMAGE_ID
@@ -861,13 +899,17 @@ IMAGE_VOLUME=$IMAGE_VOLUME
 DB_VOLUME=$DB_VOLUME
 DB_REVISION=$DB_REVISION
 CHECKOUT_COMMIT=$(git rev-parse HEAD)
+RUNNING_CONFIG_HASH=$RUNNING_CONFIG_HASH
+CONFIG_MATCHES_RUNNING=$CONFIG_MATCHES_RUNNING
 STATE
 chmod 600 "$RELEASE_DIR/deployment.env"
 cat "$RELEASE_DIR/deployment.env"
+[ "$CONFIG_MATCHES_RUNNING" = yes ] || echo "WARNING: this checkout's compose configuration is not the one the running api was created from (see below)" >&2
 EOF
 ```
 
-**`CHECKOUT_COMMIT` is what the deployment directory has checked out. It doesn't necessarily match what's running:** the running image's ID is the reliable identity. The commit that image was built from is recorded in `~/fitch-releases/deployments.log` (step 10 of a release). If the log has no entry yet, compare `IMAGE_CREATED` with the release history.
+- **Checkout vs running deployment:** `CHECKOUT_COMMIT` is what the deployment directory has checked out, which isn't necessarily what's running. The running image's ID is the reliable identity. The commit that image was built from is recorded in `~/fitch-releases/deployments.log` (step 10 of a release); if the log has no entry yet, compare `IMAGE_CREATED` with the release history.
+- **Running configuration:** `running-config/` keeps the `compose.yaml` and `Caddyfile` captured **before anything is checked out**. They belong with the running image and the backup. `CONFIG_MATCHES_RUNNING=yes` means this checkout's compose configuration is exactly the one the running `api` container was created from: Compose's config hash covers the service definition and the `.env` values it uses. **If it's `no`, the configuration behind the running deployment is uncertain.** Find and restore the configuration it was created from before relying on it for rollback, and don't release until it's resolved: [step 2](#2-keep-the-running-image-for-rollback) stops on it. The `Caddyfile` is bind-mounted, so Caddy uses the copy on disk as it was when Caddy last started.
 
 ### Stop all writers
 
@@ -924,7 +966,11 @@ docker compose exec -T db pg_dump -U fitch -d fitch --format=custom > "$B/db.dum
 docker run --rm -v "$IMAGE_VOLUME:/data:ro" -v "$B:/backup" --entrypoint sh postgres:16 -euc \
   "tar --numeric-owner -czpf /backup/images.tar.gz -C /data . && chown $(id -u):$(id -g) /backup/images.tar.gz && chmod 600 /backup/images.tar.gz"
 cp .env "$B/env"                                     # the production secrets needed to recover the deployment
-cp compose.yaml Caddyfile "$B/"
+[ -f "$RELEASE_DIR/running-config/compose.yaml" ] || fail "no running-config/: run Identify the running deployment first"
+cp "$RELEASE_DIR/running-config/compose.yaml" "$RELEASE_DIR/running-config/Caddyfile" "$B/"   # the running deployment's configuration, not the checkout's
+COUNTS=$(docker compose exec -T db psql -U fitch -d fitch -Atc "SELECT 'count_users=' || count(*) FROM users
+  UNION ALL SELECT 'count_clothing_items=' || count(*) FROM clothing_items
+  UNION ALL SELECT 'count_outfits=' || count(*) FROM outfits UNION ALL SELECT 'count_outfit_items=' || count(*) FROM outfit_items")
 cat > "$B/MANIFEST" <<MANIFEST
 started_utc=$STARTED
 finished_utc=$(date -u +%FT%TZ)
@@ -933,7 +979,10 @@ image_volume=$IMAGE_VOLUME
 db_volume=$DB_VOLUME
 running_image_id=$RUNNING_IMAGE_ID
 db_revision=$DB_REVISION
-checkout_commit=$CHECKOUT_COMMIT
+checkout_commit_at_identification=$CHECKOUT_COMMIT
+running_config_hash=$RUNNING_CONFIG_HASH
+config_matches_running=$CONFIG_MATCHES_RUNNING
+$COUNTS
 MANIFEST
 (cd "$B" && sha256sum db.dump images.tar.gz env compose.yaml Caddyfile MANIFEST > SHA256SUMS)
 chmod 600 "$B"/*
@@ -942,6 +991,8 @@ EOF
 ```
 
 - The `postgres:16` image is already on the Droplet. It's used here for GNU `tar`, which keeps numeric owners and permissions: image files are owned by uid `10001` with mode `0640`, and the directory has mode `0750`.
+- `compose.yaml` and `Caddyfile` in the set are the **running** deployment's, copied from `running-config/`. During a release, the checkout already holds the new release's files.
+- The `count_*` lines record table sizes at backup time, as evidence for [failed-migration checks](#what-to-do-when-something-fails).
 - `env` is the production `.env`. It's the most sensitive file in the set. Alternatively, keep `POSTGRES_PASSWORD` and `JWT_SECRET_KEY` in a password manager and delete `env` from off-Droplet copies, **but then restoring requires those values.**
 
 ### Verify the backup
@@ -983,7 +1034,14 @@ scp -r <user>@<droplet>:fitch-releases/<RELEASE>/backup ./fitch-backup-<RELEASE>
 
 ### Restore
 
-Restores the database and the images **from one backup set** into the running deployment. Destructive, so:
+Restores the database and the images **from one backup set** into the running deployment. It's used in two situations, which differ only at the end:
+- **Standalone restore:** steps 1–7. The application version checked in step 6 and started in step 7 is the one recorded as running (`RUNNING_IMAGE_ID`).
+- **Failed-release rollback:** steps 1–5 only, then [Roll back the application](#roll-back-the-application). **Don't run steps 6–7.** The rollback checks the restored data **with the rollback image** and only then starts it.
+  - Run steps 1–5 in a **new** release directory, which holds this restore's recovery backup. Set `RESTORE_FROM` to the failed release's backup (`<failed release directory>/backup`).
+  - After step 5, switch back with `export RELEASE_DIR=<failed release directory>`, so the rollback uses that release's recorded rollback image, revision and configuration.
+  - The database may still hold the release's migrated schema until step 3 has succeeded, so nothing may start before that.
+
+**No step starts the API automatically**, and a partial restore must never be followed by starting it. Destructive, so:
 - **Rehearse it first:** [Restoration rehearsal](#restoration-rehearsal) is required before relying on this in production.
 - **Keep the API and all writers stopped** from start to finish. **If any step fails, stop and don't start the API.**
 
@@ -998,6 +1056,7 @@ source "$RELEASE_DIR/deployment.env"
 (cd "$RESTORE_FROM" && sha256sum --check --strict SHA256SUMS)          # db.dump and images.tar.gz from the same set
 grep -qx "project=$PROJECT" "$RESTORE_FROM/MANIFEST" || fail "the backup is from another Compose project"
 grep -qx "image_volume=$IMAGE_VOLUME" "$RESTORE_FROM/MANIFEST" || fail "the backup's image volume differs"
+grep -qx "db_volume=$DB_VOLUME" "$RESTORE_FROM/MANIFEST" || fail "the backup's database volume differs from this deployment's"
 cat "$RESTORE_FROM/MANIFEST"
 EOF
 ```
@@ -1008,11 +1067,14 @@ EOF
 
 ```bash
 bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 docker compose exec -T db pg_restore --clean --if-exists --single-transaction --exit-on-error \
   -U fitch -d fitch < "$RESTORE_FROM/db.dump"
-docker compose exec -T db psql -U fitch -d fitch -Atc 'SELECT version_num FROM alembic_version'
-grep '^db_revision=' "$RESTORE_FROM/MANIFEST"                         # must match the line above
+RESTORED=$(docker compose exec -T db psql -U fitch -d fitch -Atc 'SELECT version_num FROM alembic_version')
+EXPECTED=$(sed -n 's/^db_revision=//p' "$RESTORE_FROM/MANIFEST")
+[ -n "$EXPECTED" ] && [ "$RESTORED" = "$EXPECTED" ] || fail "restored revision '$RESTORED' doesn't match the backup's '$EXPECTED'"
+echo "database restored at revision $RESTORED"
 EOF
 ```
 
@@ -1059,26 +1121,37 @@ EOF
 
 File ownership and modes come from the archive (`--numeric-owner`, `-p`, `cp -a`): files are uid `10001`, mode `0640`; the directory is uid `10001`, mode `0750`.
 
-**6. Check compatibility before starting.** Use the image that will run, which is the one currently tagged for the `api` service:
+**6. Standalone restore only: check compatibility with the intended version.** The intended version is the image recorded as running in this restore's `deployment.env`, explicitly tagged for the `api` service, not whichever image happens to carry that name. (Failed-release rollback: skip to [Roll back the application](#roll-back-the-application).)
 
 ```bash
-docker compose run --rm --no-deps api alembic current    # the revision this version expects, marked "(head)"
-docker compose run --rm --no-deps api alembic check      # "No new upgrade operations detected."
-docker compose run --rm --no-deps api python -m backend.image_cleanup   # dry run: exit 0, nothing to fix
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+[ "$CONFIG_MATCHES_RUNNING" = yes ] || fail "this checkout's configuration isn't the one the recorded version ran with"
+SERVICE_IMAGE=$(docker compose config --images | grep -- '-api$') || fail "cannot determine the api image name"
+docker tag "$RUNNING_IMAGE_ID" "$SERVICE_IMAGE"
+[ "$(docker image inspect --format '{{ .Id }}' "$SERVICE_IMAGE")" = "$RUNNING_IMAGE_ID" ] || fail "retag failed"
+docker compose run --rm --no-deps api alembic current | grep '(head)' > /dev/null || fail "the restored database isn't at this version's head revision"
+docker compose run --rm --no-deps api alembic check || fail "the restored schema doesn't match this version's models"
+docker compose run --rm --no-deps api python -m backend.image_cleanup || fail "image references and files don't match"
+echo "restored data is compatible with $RUNNING_IMAGE_ID"
+EOF
 ```
 
-If the restored revision is older than this version's head, either [roll back the application](#roll-back-the-application) to the version that matches the backup, or run the release's migrations ([step 6](#6-apply-migrations)), then repeat these checks.
+If it stops because the backup is from a different version, keep the API offline. Then either restore a backup that matches this version, or switch to the version that matches the backup ([Roll back the application](#roll-back-the-application), when you have its `deployment.env`).
 
-**7. Start and verify:** `docker compose up -d --no-build --wait --wait-timeout 180 api`, then the [health check and smoke test](#9-health-check-and-smoke-test), then restore the cron entries.
+**7. Standalone restore only, and only if step 6 passed:** `docker compose up -d --no-build --wait --wait-timeout 180 api`, then the [health check and smoke test](#9-health-check-and-smoke-test), then restore the cron entries.
 
 **If only part of a restore succeeds:**
 
 | Situation | Meaning | What to do |
 | --- | --- | --- |
-| Step 3 failed | Database unchanged (transaction rolled back); images untouched | Nothing to undo. Investigate and retry, or abandon: `docker compose start api` |
+| Step 3 failed | Database as it was before the restore attempt (transaction rolled back); images untouched | **Keep the API offline:** that earlier state may be exactly what made the restore necessary, such as a migrated schema after a failed release. Investigate and retry step 3. Never start the API to get out of this |
 | Step 3 succeeded, step 4 or 5 failed | **Database restored, images not (or partly)** | Keep the API offline. Retry steps 4–5 from the same backup set. If the archive itself is unusable, restore the step 2 recovery backup instead (database and images), which returns everything to the state before the restore |
 | Step 5 verification failed | Live images don't match the staged copy | Keep offline. Re-run step 5; if it keeps failing, check disk space (`df -h /`) and restore from the recovery backup |
 | Step 6 checks failed | Data restored, but this version doesn't match it | Keep offline. Use the application version that matches the backup ([roll back](#roll-back-the-application)) or migrate forward, then re-check |
+| Any step failed | Partial restore | **The API is never started.** Start it only after steps 3–5 **and** the compatibility checks (step 6, or the checks in Roll back the application) have all passed |
 
 ### Restoration rehearsal
 

@@ -23,9 +23,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: backend-validation-${{ github.ref }}
-  # A new push to a pull request supersedes its previous run. Runs on main are never cancelled,
-  # so every commit on main gets a complete result.
+  # Pull requests share one group per PR, so a new push cancels that PR's superseded run.
+  # Every other run (push to main, manual dispatch) gets its own group (the run id), so it is
+  # never cancelled or replaced by, and never cancels or replaces, another run.
+  group: backend-validation-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

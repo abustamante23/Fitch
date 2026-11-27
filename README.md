@@ -108,8 +108,7 @@ Run every command from the repository root: the default SQLite path `./Fitch.db`
 **1. Clone the repository**
 
 ```bash
-git clone https://github.com/abustamante23/Fitch.git
-cd Fitch
+git clone https://github.com/abustamante23/Fitch.git && cd Fitch
 ```
 
 **2. Create and activate a virtual environment**
@@ -184,6 +183,7 @@ The backend reads its configuration from environment variables, or from a `.env`
 | `POSTGRES_PASSWORD` | Password of the production `fitch` database user. Compose passes it to the `db` container and builds `DATABASE_URL` from it | **Yes** for Compose | none (Compose refuses to start without it) | **URL-safe characters only** (no `@ : / # ?`), because it's embedded in `DATABASE_URL`. `secrets.token_urlsafe(32)` output is safe | Docker Compose only | **Secret.** In the server-side `.env` only |
 | `TEST_POSTGRES_URL` | Enables the PostgreSQL tests | No | unset (those tests are skipped) | URL of an **empty, disposable** PostgreSQL database. The tests refuse to run if it has tables, and leave it empty | Tests, CI | **Never** point it at production or a database with data you need. Set it in the shell, not in `.env` |
 | `SMOKE_BASE_URL` | Base URL for `.github/scripts/compose_smoke.py` | No | `http://127.0.0.1:8000` | URL | CI only | |
+| `FITCH_SMOKE_EMAIL`, `FITCH_SMOKE_PASSWORD`, `FITCH_SMOKE_EMAIL_2`, `FITCH_SMOKE_PASSWORD_2` | Credentials of the two dedicated smoke-test accounts for `scripts/smoke_test.py` | No (prompted for if unset) | none | Any; passed to the API as JSON, never printed | The operator's shell when running the smoke test; the tests set their own | **Passwords:** set them only for one shell session with `read -rs` (see [Production smoke test](#production-smoke-test)), never in `.env` or a file in the repository |
 | `COMPOSE_PROJECT_NAME` | Docker Compose project name, which prefixes volume names (`<project>_image_data`) | No | The directory name, lowercased (`fitch` for a `Fitch` clone) | Compose project name | CI sets a unique one per run; leave unset in production | Changing it in production points Compose at **new, empty volumes** |
 
 ### Local SQLite
@@ -249,7 +249,7 @@ For any database that already holds data:
 
 1. **Back up first:**
    ```bash
-   pg_dump --format=custom --file=backup_$(date +%Y%m%d_%H%M).dump "postgresql://app_user:PASSWORD@HOST:5432/digital_wardrobe"
+   pg_dump --format=custom --file="backup_$(date +%Y%m%d_%H%M).dump" "postgresql://app_user:PASSWORD@HOST:5432/digital_wardrobe"
    ```
    In production, use [Backup and restore](#backup-and-restore).
 2. **Check where it is:** `python -m alembic current`, with `DATABASE_URL` pointing at that database.
@@ -384,7 +384,7 @@ Safety rules:
 - Each file is re-checked against the database before it's deleted.
 - Symlinks are never followed.
 
-Exit codes: `0` nothing to fix, `1` problems found or not all fixed, `2` error. A weekly cron example:
+Exit codes: `0` nothing to fix, `1` problems found or not all fixed, `2` error. A scheduled run is a writer: releases and backups pause it ([Stop all writers](#stop-all-writers)). A weekly cron example:
 
 ```cron
 0 4 * * 0  cd /path/to/Fitch && docker compose run --rm api python -m backend.image_cleanup --delete >> /var/log/fitch-image-cleanup.log 2>&1
@@ -444,6 +444,7 @@ The tests use temporary SQLite databases and image directories, and generate a r
 | `tests/test_outfit_generation.py` | Color resolution, scoring equivalence, ranking, generation API contract, legacy rows |
 | `tests/test_outfit_integrity.py` | Item deletion versus saved outfits, rollback, **PostgreSQL concurrency** |
 | `tests/test_migrations.py` | Alembic head, models versus schema, data preserved on upgrade |
+| `tests/test_smoke_script.py` | `scripts/smoke_test.py` against a local server: passes on a correct API, **fails** on a wrong status or value expectation and on a cross-user leak, always cleans up, handles special characters in passwords |
 | `tests/test_docs.py` | `docs/api.md` and this README agree with the code: routes, status codes, authentication, example payloads, environment variables |
 
 Run one file, or one test, with:
@@ -486,6 +487,10 @@ $env:TEST_POSTGRES_URL = "postgresql+psycopg://app_user:password@127.0.0.1:5432/
 - every pull request to `main`;
 - **every push to `main`**, including merges;
 - manually: `gh workflow run backend-validation.yml --ref <branch>`, or the "Run workflow" button on GitHub's Actions tab.
+
+**Concurrency:**
+- A new push to a pull request cancels that pull request's previous, superseded run.
+- Every push to `main` and every manual run gets its own concurrency group. It's never cancelled or queued behind another run, and never cancels one, so every commit on `main` gets a complete result.
 
 It has two jobs:
 
@@ -558,8 +563,7 @@ For a new Ubuntu 24.04 Droplet. **The existing production server is already set 
    ```
 5. **Code:** clone into a directory named `Fitch`, which makes the Compose project `fitch`, and check out the approved release commit:
    ```bash
-   git clone https://github.com/abustamante23/Fitch.git && cd Fitch
-   git checkout --detach <approved-commit-sha>
+   git clone https://github.com/abustamante23/Fitch.git && cd Fitch && git checkout --detach <approved-commit-sha>
    ```
 6. **Secrets:** create `.env` with `POSTGRES_PASSWORD` and `JWT_SECRET_KEY`, generated as shown in [Run with Docker Compose](#run-with-docker-compose). Then `chmod 600 .env`. Never paste these values into tickets, chat or logs.
 7. **Resource check:** `df -h /` and `free -h`.
@@ -572,203 +576,523 @@ For a new Ubuntu 24.04 Droplet. **The existing production server is already set 
    docker compose ps                                  # db and api "healthy", caddy running
    ```
    The volumes `postgres_data`, `image_data`, `caddy_data` and `caddy_config` are created automatically, and persist across restarts and rebuilds.
-9. **Verify from outside the Droplet:**
+9. **Verify from outside the Droplet.** These are real `GET` requests that fail on HTTP errors and validate the certificate (never use `-k`):
    ```bash
-   curl -sI https://api.fitch.live/health      # HTTP/2 200 with a valid certificate
-   curl -s https://api.fitch.live/health       # {"status":"ok"}
-   curl -sI http://api.fitch.live/health       # redirect to https
+   curl --fail --silent --show-error https://api.fitch.live/health | grep -Fxq '{"status":"ok"}' && echo "health: ok"
+   curl --fail --silent --show-error --dump-header - --output /dev/null https://api.fitch.live/health   # status line and headers
+   curl --silent --show-error --output /dev/null --write-out '%{http_code} -> %{redirect_url}
+' http://api.fitch.live/health   # a 3xx redirect to https://
    ```
-   Then run the [production smoke test](#production-smoke-test).
+   Then register the smoke-test accounts and run the [production smoke test](#production-smoke-test).
 10. **Exposure check:** from outside, ports 8000 and 5432 must not be reachable, e.g. `nc -zv -w3 <droplet-ip> 8000` should fail.
 
 ## Releasing an update
 
 A repeatable procedure for updating the existing production deployment. **Only deploy a reviewed commit on `main` whose CI run passed.**
 
-> **Verification status:** this procedure was written from the repository configuration. **None of it, including the backups, deployment and rollback, has been run against production yet.** The [production smoke test](#production-smoke-test) script was run unchanged against a disposable local server (two throwaway accounts, every check passed), but not against `https://api.fitch.live`. Expect to adjust details the first time it's used, and update this section afterwards.
+> **Verification status:** this procedure, the [backup and restore](#backup-and-restore) procedures and the rollback steps were written from the repository configuration (`compose.yaml`, `Dockerfile`, `Caddyfile`, `alembic/env.py`) and reviewed command by command. **None of them has been run against production, or end to end on a Docker host.** What has been executed:
+> - the bash blocks pass `bash -n` and ShellCheck;
+> - the PostgreSQL dump/restore options, the archive and consistency checks were run against a local PostgreSQL 17 (no Docker);
+> - the [production smoke test](#production-smoke-test) script was run against disposable local servers, never against `https://api.fitch.live`.
+>
+> **Rehearse the release, backup and restore end to end on a disposable Docker host first** (see [Restoration rehearsal](#restoration-rehearsal)). That rehearsal is a release prerequisite tracked in #15.
 
-### 1. Pre-deployment checks
+### How the procedures are run
 
-On your machine:
+All production procedures run on the Droplet, in the deployment checkout (the directory holding `compose.yaml` and the production `.env`, `~/Fitch` below). Each release or backup gets its own **release directory**, readable only by you, for its state, backups and notes:
 
 ```bash
-gh run list --workflow backend-validation.yml --branch main --limit 5   # the release commit's run must have passed
+cd ~/Fitch && RELEASE_DIR=~/fitch-releases/$(date -u +%Y%m%dT%H%M%SZ) && export RELEASE_DIR   && mkdir -p "$RELEASE_DIR" && chmod 700 "$RELEASE_DIR" && echo "$RELEASE_DIR"
 ```
 
-Before starting, confirm:
-- the release commit is decided;
-- its CI run passed;
-- no release-blocking issues are open (currently #15);
-- any release notes, such as migrations or data changes, have been read.
+- **Fail-fast blocks:** multi-step blocks run as `bash -euo pipefail <<'EOF' … EOF`. They stop at the first failing command, or print `STOP: …` and exit when a check fails. **If a block stops, don't continue with the next step:** follow [What to do when something fails](#what-to-do-when-something-fails).
+- **Same shell:** keep the same shell open for the whole release, because the blocks need `RELEASE_DIR`. If you lose it, `export RELEASE_DIR=` with the same directory again.
 
-On the Droplet, in the `Fitch` directory:
+### Release steps
+
+| # | Step | API state |
+| --- | --- | --- |
+| 1 | [Verify the release commit and CI](#1-verify-the-release-commit-and-ci) | old version serving |
+| 2 | [Identify the running deployment](#identify-the-running-deployment) and [keep its image for rollback](#2-keep-the-running-image-for-rollback) | old version serving |
+| 3 | [Build the new image](#3-build-the-new-image) | old version serving |
+| 4 | [Start maintenance: stop all writers](#stop-all-writers) | **offline** |
+| 5 | [Coordinated backup](#coordinated-backup) and [verification](#verify-the-backup) | offline |
+| 6 | [Apply migrations](#6-apply-migrations) | offline |
+| 7 | [Verify the database revision and schema](#7-verify-the-database) | offline |
+| 8 | [Start the new version](#8-start-the-new-version) | new version serving |
+| 9 | [Health check and smoke test](#9-health-check-and-smoke-test) | new version serving |
+| 10 | [End maintenance](#10-end-maintenance) | new version serving |
+
+During maintenance (steps 4–8), Caddy keeps running and answers `502` for API requests.
+
+#### 1. Verify the release commit and CI
+
+On your own machine, note the full commit SHA of the approved release on `main`, and confirm its CI run passed:
 
 ```bash
-git rev-parse HEAD                      # the commit currently deployed: write it down for rollback
-docker compose ps                       # everything healthy before you start
-curl -s https://api.fitch.live/health
-df -h /                                 # enough free disk for a build and two backups
-free -h                                 # enough memory for a build (there's no swap)
-docker compose config --quiet           # the Compose file and .env are valid; prints nothing on success
-grep -c -E '^(POSTGRES_PASSWORD|JWT_SECRET_KEY)=.+' .env   # should print 2; never cat .env
-docker compose run --rm api alembic current                # the database's current revision
+gh run list --workflow backend-validation.yml --branch main --limit 10   # the release commit's run: "completed success"
 ```
 
-Plan a short maintenance window: the API restarts during the release.
+Before continuing:
+- confirm no release-blocking issues are open (#15 at the time of writing);
+- read the release's notes for migrations and data changes;
+- on the Droplet, check resources: `df -h /` (room for a build plus a backup) and `free -h` (there's no swap).
 
-### 2. Back up
+#### 2. Keep the running image for rollback
 
-Take the database and image backups **together**, so they form one recovery point. Details are in [Backup and restore](#backup-and-restore):
+First run [Identify the running deployment](#identify-the-running-deployment), which writes `deployment.env`. Then tag the image **the running container actually uses**, and check the tag:
 
 ```bash
-STAMP=$(date +%Y%m%d_%H%M)
-mkdir -p ~/fitch-backups && chmod 700 ~/fitch-backups
-docker compose exec -T db pg_dump -U fitch -d fitch --format=custom > ~/fitch-backups/db_$STAMP.dump
-docker run --rm -v fitch_image_data:/data:ro -v ~/fitch-backups:/backup alpine tar czf /backup/images_$STAMP.tar.gz -C /data .
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+ROLLBACK_IMAGE="fitch-api-rollback:$(basename "$RELEASE_DIR")"
+docker tag "$RUNNING_IMAGE_ID" "$ROLLBACK_IMAGE"
+[ "$(docker image inspect --format '{{ .Id }}' "$ROLLBACK_IMAGE")" = "$RUNNING_IMAGE_ID" ] \
+  || fail "the rollback tag $ROLLBACK_IMAGE doesn't point at the running image"
+echo "ROLLBACK_IMAGE=$ROLLBACK_IMAGE" >> "$RELEASE_DIR/deployment.env"
+echo "rollback image: $ROLLBACK_IMAGE -> $RUNNING_IMAGE_ID"
+EOF
 ```
 
-[Verify both backups](#verify-a-backup) before continuing.
+#### 3. Build the new image
 
-### 3. Deploy
+Still before maintenance. The running container keeps its image while the new one builds. Set `RELEASE_COMMIT` to the full SHA from step 1:
 
 ```bash
+export RELEASE_COMMIT=<full-approved-commit-sha>
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+: "${RELEASE_COMMIT:?set RELEASE_COMMIT to the approved full commit SHA first}"
 git fetch origin
-git checkout --detach <approved-commit-sha>
-git log -1 --oneline                                  # confirm it's the approved commit
-docker tag fitch-api:latest fitch-api:previous 2>/dev/null || true   # keep the running image for rollback
-docker compose build api                              # must finish without errors
-docker compose run --rm api alembic upgrade head      # only if the release has migrations; harmless otherwise
-docker compose run --rm api alembic current           # ends with "(head)"
-docker compose up -d                                  # recreates api; db, caddy and all volumes are kept
-docker compose ps                                     # api "healthy" within about a minute
-curl -s https://api.fitch.live/health
+git checkout --detach "$RELEASE_COMMIT"
+[ "$(git rev-parse HEAD)" = "$RELEASE_COMMIT" ] || fail "checkout is not the approved commit"
+docker compose build api
+SERVICE_IMAGE=$(docker compose config --images | grep -- '-api$') || fail "cannot determine the api image name"
+NEW_IMAGE_ID=$(docker image inspect --format '{{ .Id }}' "$SERVICE_IMAGE")
+[ "$NEW_IMAGE_ID" != "$RUNNING_IMAGE_ID" ] || fail "the build produced the running image; nothing to release"
+{ echo "RELEASE_COMMIT=$RELEASE_COMMIT"; echo "SERVICE_IMAGE=$SERVICE_IMAGE"; echo "NEW_IMAGE_ID=$NEW_IMAGE_ID"; } >> "$RELEASE_DIR/deployment.env"
+echo "built $SERVICE_IMAGE -> $NEW_IMAGE_ID"
+EOF
 ```
 
-Never deploy an unreviewed branch. Never use `docker compose down -v`.
+**If the build fails, nothing has changed:** the old version is still serving. Put the checkout back with `git checkout --detach <CHECKOUT_COMMIT from deployment.env>`, then investigate.
+
+#### 4. Start maintenance
+
+Follow [Stop all writers](#stop-all-writers). From here until step 8 the API stays offline. **Don't restart the old version while a migration may have changed the schema.**
+
+#### 5. Back up
+
+Run [Coordinated backup](#coordinated-backup), then [Verify the backup](#verify-the-backup). Copy it off the Droplet ([Store backups off the Droplet](#store-backups-off-the-droplet)) before continuing if the release contains migrations that change or delete data.
+
+#### 6. Apply migrations
+
+Migrations run with the **new** image, while the old API is stopped:
+
+```bash
+bash -euo pipefail <<'EOF'
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+docker compose run --rm --no-deps api alembic upgrade head 2>&1 | tee "$RELEASE_DIR/migrate.log"
+EOF
+```
+
+`alembic/env.py` runs all pending migrations in **one transaction**, so on PostgreSQL a failed upgrade normally rolls back completely. Don't rely on that: [check the revision](#7-verify-the-database) either way. A future migration may contain steps that can't run in a transaction.
+
+#### 7. Verify the database
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+CURRENT=$(docker compose run --rm --no-deps api alembic current 2>/dev/null | tail -1)
+HEADS=$(docker compose run --rm --no-deps api alembic heads 2>/dev/null | tail -1)
+echo "before: $DB_REVISION   now: $CURRENT   release head: $HEADS"
+case "$CURRENT" in *"(head)"*) ;; *) fail "the database is not at the release's head revision" ;; esac
+docker compose run --rm --no-deps api alembic check || fail "the schema doesn't match the release's models"
+EOF
+```
+
+#### 8. Start the new version
+
+```bash
+docker compose up -d --no-build --wait --wait-timeout 180 api && docker compose ps
+```
+
+`--no-build` uses the image built in step 3. `--wait` returns only once the health check passes, and fails otherwise. The `db` and `caddy` containers and all volumes are left as they are.
+
+#### 9. Health check and smoke test
+
+From your own machine, against the public URL, with certificate validation (never `-k`):
+
+```bash
+curl --fail --silent --show-error https://api.fitch.live/health | grep -Fxq '{"status":"ok"}' && echo "health: ok"
+curl --fail --silent --show-error --dump-header - --output /dev/null https://api.fitch.live/health   # status line and headers
+```
+
+Then run the [production smoke test](#production-smoke-test). **Any failure here is a failed release.**
+
+#### 10. End maintenance
+
+- Restore any paused cron entries ([Stop all writers](#stop-all-writers) saved them in `$RELEASE_DIR/crontab.before`): `crontab "$RELEASE_DIR/crontab.before"`.
+- Record the release: `echo "$(date -u +%FT%TZ) commit=$(git rev-parse HEAD) image=$(docker inspect --format '{{ .Image }}' "$(docker compose ps --quiet api)")" >> ~/fitch-releases/deployments.log`. The image doesn't carry its commit, so this log is the record of what's deployed.
+- Keep the release directory, including the backup, until the next successful release.
+
+### What to do when something fails
+
+| Failed during | State | What to do |
+| --- | --- | --- |
+| Steps 1–3 (before maintenance) | Nothing changed; the old version is serving | Put the checkout back (`git checkout --detach $CHECKOUT_COMMIT`), investigate, start again later |
+| Step 4 or 5 (stopping writers, backup) | API stopped; **database not migrated** | Fix the problem and retry the backup, or abandon the release: `git checkout --detach $CHECKOUT_COMMIT`, `docker compose start api` (restarts the old, stopped container and its old image), restore the cron entries, then run the health check and smoke test |
+| Step 6 or 7 (migrations) | API stopped; database state **uncertain** | **Keep the API offline.** Compare `alembic current` with `DB_REVISION` in `deployment.env`. **Same revision:** the transaction rolled back, so you may abandon the release as in the previous row. **Different revision:** some or all migrations were applied. Either fix forward (only if all of them were applied and step 7 passes), or [restore the backup](#restore) and then [roll back the application](#roll-back-the-application). Never start the old version on a migrated schema |
+| Step 8 or 9 (new version unhealthy, smoke test failed) | New version may be running | Stop it: `docker compose stop api`. **No migration in this release** (revision unchanged): [roll back the application](#roll-back-the-application). **The release migrated:** read that migration's notes. Unless they explicitly say the old version works with the new schema, [restore the backup](#restore) first, then roll back the application |
+| Out of memory or disk at any point | Depends on the step | Stop, free resources, then use the row for that step |
+
+A matching Alembic revision only says which migrations ran, not that every data change was reversible. If any step reports something unexpected, stay offline and restore the backup.
+
+### Roll back the application
+
+Switches the API back to the image recorded in step 2. **Only after any needed [database and image restore](#restore) has completed and been verified.**
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+[ -n "${ROLLBACK_IMAGE:-}" ] || fail "no rollback image recorded"
+[ "$(docker image inspect --format '{{ .Id }}' "$ROLLBACK_IMAGE")" = "$RUNNING_IMAGE_ID" ] || fail "rollback image missing or changed"
+docker compose stop api
+git checkout --detach "$CHECKOUT_COMMIT"            # the configuration that ran with that image
+SERVICE_IMAGE=$(docker compose config --images | grep -- '-api$') || fail "cannot determine the api image name"
+docker tag "$ROLLBACK_IMAGE" "$SERVICE_IMAGE"
+[ "$(docker image inspect --format '{{ .Id }}' "$SERVICE_IMAGE")" = "$RUNNING_IMAGE_ID" ] || fail "retag failed"
+CURRENT=$(docker compose exec -T db psql -U fitch -d fitch -Atc 'SELECT version_num FROM alembic_version')
+[ "$CURRENT" = "$DB_REVISION" ] || fail "database is at $CURRENT, the old version expects $DB_REVISION: restore first"
+docker compose up -d --no-build --wait --wait-timeout 180 api
+EOF
+```
+
+Then run the [health check and smoke test](#9-health-check-and-smoke-test), and restore the cron entries.
 
 ### Production smoke test
 
-Run it from your machine against production right after each deployment. It uses two **dedicated smoke-test accounts**: register them once, keep their passwords in a password manager, and never use real users' accounts. It only creates and deletes the smoke accounts' own data, so it never touches real user data.
+`scripts/smoke_test.py` checks a deployed API end to end. It uses only the Python standard library.
+- **Pass/fail:** every check asserts the exact HTTP status and the returned data, and the script exits non-zero on the first mismatch.
+- **What it covers:** health; authentication with and without a token; the identity of both accounts; item creation, update and read-back; the clean-item list; image upload, plus download by the owner (`200`), without a token (`401`) and by the other user (`404`); generation returning exactly the created outfit; saving and reading the outfit; cross-user `404`s; and deletion integrity (the outfit keeps its remaining items, the image is removed, and the outfit is removed with its last item).
+- **Data:** it creates and deletes only its own data. Item and outfit names start with `smoke-test`. Cleanup runs even after a failure.
+- **Exit codes:** `0` passed, `1` a check failed, `2` configuration or connection error.
+- **TLS:** certificates are always verified.
+
+**One-time setup: two dedicated smoke-test accounts.** Never use real users' accounts. Use two addresses you control, and store the passwords in a password manager.
 
 ```bash
-set -euo pipefail
-BASE=https://api.fitch.live
-json() { python -c "import json,sys; print(json.load(sys.stdin)$1)"; }
-login() { curl -sf -X POST "$BASE/auth/login" -H "Content-Type: application/json" \
-  -d "{\"email\": \"$1\", \"password\": \"$2\"}" | json "['access_token']"; }
-A="Authorization: Bearer $(login "$SMOKE_EMAIL" "$SMOKE_PASSWORD")"
-B="Authorization: Bearer $(login "$SMOKE_EMAIL_2" "$SMOKE_PASSWORD_2")"
-curl -sf "$BASE/health"; echo
-curl -sf "$BASE/auth/me" -H "$A" > /dev/null && echo "auth ok"
-curl -s -o /dev/null -w "no token: %{http_code} (expect 401)\n" "$BASE/auth/me"
-new() { curl -sf -X POST "$BASE/items" -H "$A" -H "Content-Type: application/json" \
-  -d "{\"name\": \"smoke $1\", \"category\": \"$1\", \"primary_color\": \"black\"}" | json "['id']"; }
-TOP=$(new TOP); BOTTOM=$(new BOTTOM); SHOES=$(new SHOES)
-curl -sf -X PUT "$BASE/items/$TOP" -H "$A" -H "Content-Type: application/json" \
-  -d '{"name": "smoke top 2", "category": "TOP", "primary_color": "white"}' > /dev/null && echo "update ok"
-curl -sf "$BASE/items?status=CLEAN" -H "$A" > /dev/null && echo "list ok"
-python -c "from PIL import Image; Image.new('RGB', (32, 32), (10, 120, 200)).save('smoke.jpg')"
-URI=$(curl -sf -X POST "$BASE/items/$TOP/image" -H "$A" -F "file=@smoke.jpg" | json "['image_uri']")
-curl -s -o /dev/null -w "image: %{http_code} (expect 200)\n" "$BASE$URI" -H "$A"
-curl -s -o /dev/null -w "image, no token: %{http_code} (expect 401)\n" "$BASE$URI"
-curl -s -o /dev/null -w "image, other user: %{http_code} (expect 404)\n" "$BASE/items/$TOP/image" -H "$B"
-IDS=$(curl -sf "$BASE/items/outfits" -H "$A" | python -c "import json,sys; print([o['item_ids'] for o in json.load(sys.stdin) if set(o['item_ids']) == {$TOP,$BOTTOM,$SHOES}][0])")
-OUTFIT=$(curl -sf -X POST "$BASE/outfits" -H "$A" -H "Content-Type: application/json" \
-  -d "{\"outfit_name\": \"smoke\", \"item_ids\": $IDS}" | json "['id']")
-curl -sf "$BASE/outfits/$OUTFIT" -H "$A" | json "['item_ids']"
-curl -s -o /dev/null -w "outfit, other user: %{http_code} (expect 404)\n" "$BASE/outfits/$OUTFIT" -H "$B"
-# Cleanup (also checks relationship integrity: deleting the outfit's last item deletes the outfit)
-for ITEM in $TOP $BOTTOM $SHOES; do curl -sf -X DELETE "$BASE/items/$ITEM" -H "$A" -w "delete item: %{http_code}\n"; done
-curl -s -o /dev/null -w "outfit after its items were deleted: %{http_code} (expect 404)\n" "$BASE/outfits/$OUTFIT" -H "$A"
-curl -s -o /dev/null -w "image after item deletion: %{http_code} (expect 404)\n" "$BASE$URI" -H "$A"
-rm -f smoke.jpg
+python3 scripts/smoke_test.py --register     # prompts for both emails and passwords; passwords aren't echoed
 ```
 
-Set `SMOKE_EMAIL`, `SMOKE_PASSWORD`, `SMOKE_EMAIL_2` and `SMOKE_PASSWORD_2` in your shell first, never in a file in the repository. The script stops at the first failed request.
+`--register` against production creates those two accounts there. That's a one-time, deliberate action.
 
-Two more checks:
-- **Image persistence:** run `docker compose restart api` on the Droplet, then confirm an existing image of a smoke-test item still downloads.
-- **Cleanup:** if the script stops early, delete any `smoke …` items the first smoke account still has, via `GET /items` and `DELETE /items/{item_id}`.
+**After each deployment**, from your machine in a checkout of the repository:
 
-### Failure and rollback
+```bash
+python3 scripts/smoke_test.py                 # prompts, or reads FITCH_SMOKE_EMAIL(_2) / FITCH_SMOKE_PASSWORD(_2)
+```
 
-**A deployment has failed if any of these happen:**
-- the image build fails;
-- a migration fails;
-- a container isn't healthy within a few minutes;
-- HTTPS or `/health` fails from outside;
-- login or token checks fail;
-- smoke-test data is wrong, for example items missing from outfits or another user's data visible;
-- image uploads or downloads fail;
-- the Droplet runs out of memory or disk, so the service can't run reliably.
+To avoid retyping, set the variables for one shell session only. `read -rs` doesn't echo and doesn't enter your shell history:
 
-**What to do:**
-1. **Stop the rollout.**
-   - If the build or migration failed, **don't run `docker compose up -d`**: the previous containers keep serving the old version.
-   - Read the logs: `docker compose logs --tail 200 api`.
-2. **Decide whether the database must be rolled back**: compare `alembic current` with the value written down before the release.
-   - **No migration ran** (same revision): only the code needs rolling back. The data is compatible.
-   - **A migration ran:** don't run `alembic downgrade` automatically. Downgrades can lose data. For example, `20261124_0003`'s downgrade can't restore deleted values, as described in [Migration `20261124_0003` and data loss](#migration-20261124_0003-and-data-loss). Only use a downgrade if that migration's documentation says it's safe. Otherwise restore the backup (step 4).
-3. **Roll back the application:**
-   ```bash
-   git checkout --detach <previous-commit-sha>
-   docker tag fitch-api:previous fitch-api:latest && docker compose up -d --no-build api   # fastest: reuse the kept image
-   # or rebuild it from source: docker compose build api && docker compose up -d
-   ```
-4. **Restore the data**, only if needed. Restore the database and the images **from the same backup**: see [Restore](#restore).
-5. **Verify:** `docker compose ps`, `/health`, then the smoke test.
-6. **Never use `docker compose down -v`**, and never delete volumes, to get out of a problem.
+```bash
+read -r FITCH_SMOKE_EMAIL; read -rs FITCH_SMOKE_PASSWORD; read -r FITCH_SMOKE_EMAIL_2; read -rs FITCH_SMOKE_PASSWORD_2
+export FITCH_SMOKE_EMAIL FITCH_SMOKE_PASSWORD FITCH_SMOKE_EMAIL_2 FITCH_SMOKE_PASSWORD_2
+```
+
+Other ways to run it:
+- **Disposable server:** use `--base-url`, e.g. `--base-url http://127.0.0.1:8000`. That's how it's tested.
+- **Automated tests:** `tests/test_smoke_script.py` runs it against a local server, including deliberately wrong expectations, which must make it fail.
+
+**Image persistence:** this check isn't covered by the script. After `docker compose restart api`, download an image that existed before the restart.
 
 ## Backup and restore
 
-> **Verification status:** these commands were written from the repository configuration and haven't been run against production, or against a local Docker stack (Docker wasn't available when this was written). Test them on a disposable stack before relying on them.
+The database holds the image keys and the `image_data` volume holds the files, so **a backup is only consistent if nothing writes to either while both are taken.** Back them up together, as one set, with all writers stopped, and restore them as one set. Matching checksums only show that files weren't corrupted or altered after the backup. They **don't** show that the database and images match: [Verify the backup](#verify-the-backup) checks that separately.
 
-Back up the database and the image volume **together**: the database holds the image keys and the volume holds the files. Restoring only one leaves broken references or orphaned files. Each backup contains personal data (emails, password hashes, photos), so protect it accordingly.
+> **Verification status:** these procedures haven't been run against production or end to end on a Docker host. See [Releasing an update](#releasing-an-update) for what was executed, and [Restoration rehearsal](#restoration-rehearsal) for the required rehearsal.
 
-### Create a backup
+Every backup contains personal data (emails, password hashes, photos) and the production secrets (`.env`). Keep it access-restricted and encrypted at rest.
 
-```bash
-STAMP=$(date +%Y%m%d_%H%M)
-mkdir -p ~/fitch-backups && chmod 700 ~/fitch-backups
-docker compose exec -T db pg_dump -U fitch -d fitch --format=custom > ~/fitch-backups/db_$STAMP.dump
-docker run --rm -v fitch_image_data:/data:ro -v ~/fitch-backups:/backup alpine tar czf /backup/images_$STAMP.tar.gz -C /data .
-cp .env ~/fitch-backups/env_$STAMP && chmod 600 ~/fitch-backups/env_$STAMP   # configuration needed to restore
-(cd ~/fitch-backups && sha256sum db_$STAMP.dump images_$STAMP.tar.gz > SHA256SUMS_$STAMP)
-```
+### Identify the running deployment
 
-The `.env` copy contains the production secrets. Store it more strictly than anything else, or keep the secrets in a password manager and leave it out.
-
-### Verify a backup
+Never assume names: read them from the running containers. This writes `$RELEASE_DIR/deployment.env`, which the other procedures use, and stops if anything doesn't match.
 
 ```bash
-docker compose exec -T db pg_restore --list < ~/fitch-backups/db_$STAMP.dump > /dev/null && echo "database dump readable"
-tar tzf ~/fitch-backups/images_$STAMP.tar.gz > /dev/null && echo "image archive readable"
-(cd ~/fitch-backups && sha256sum -c SHA256SUMS_$STAMP)
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+API=$(docker compose ps --all --quiet api)
+[ -n "$API" ] || fail "no api container for this Compose project: are you in the deployment directory?"
+[ "$(printf '%s\n' "$API" | wc -l)" -eq 1 ] || fail "more than one api container"
+DB=$(docker compose ps --quiet db)
+[ -n "$DB" ] || fail "the db container isn't running"
+PROJECT=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$API")
+COMPOSE_NAME=$(docker compose config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])')
+[ "$PROJECT" = "$COMPOSE_NAME" ] || fail "running project '$PROJECT' differs from this directory's project '$COMPOSE_NAME'"
+RUNNING_IMAGE_ID=$(docker inspect --format '{{ .Image }}' "$API")
+RUNNING_IMAGE_REF=$(docker inspect --format '{{ .Config.Image }}' "$API")
+IMAGE_VOLUME=$(docker inspect --format '{{ range .Mounts }}{{ if eq .Destination "/data/images" }}{{ .Name }}{{ end }}{{ end }}' "$API")
+DB_VOLUME=$(docker inspect --format '{{ range .Mounts }}{{ if eq .Destination "/var/lib/postgresql/data" }}{{ .Name }}{{ end }}{{ end }}' "$DB")
+[ -n "$IMAGE_VOLUME" ] || fail "no volume is mounted at /data/images in the api container"
+[ -n "$DB_VOLUME" ] || fail "no volume is mounted at /var/lib/postgresql/data in the db container"
+for VOLUME in "$IMAGE_VOLUME" "$DB_VOLUME"; do
+  OWNER=$(docker volume inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$VOLUME") \
+    || fail "volume $VOLUME doesn't exist"
+  [ "$OWNER" = "$PROJECT" ] || fail "volume $VOLUME belongs to project '$OWNER', not '$PROJECT'"
+done
+DB_REVISION=$(docker compose exec -T db psql -U fitch -d fitch -Atc 'SELECT version_num FROM alembic_version')
+[ -n "$DB_REVISION" ] || fail "cannot read the database revision"
+cat > "$RELEASE_DIR/deployment.env" <<STATE
+PROJECT=$PROJECT
+RUNNING_IMAGE_ID=$RUNNING_IMAGE_ID
+RUNNING_IMAGE_REF=$RUNNING_IMAGE_REF
+IMAGE_CREATED=$(docker image inspect --format '{{ .Created }}' "$RUNNING_IMAGE_ID")
+IMAGE_VOLUME=$IMAGE_VOLUME
+DB_VOLUME=$DB_VOLUME
+DB_REVISION=$DB_REVISION
+CHECKOUT_COMMIT=$(git rev-parse HEAD)
+STATE
+chmod 600 "$RELEASE_DIR/deployment.env"
+cat "$RELEASE_DIR/deployment.env"
+EOF
 ```
+
+**`CHECKOUT_COMMIT` is what the deployment directory has checked out. It doesn't necessarily match what's running:** the running image's ID is the reliable identity. The commit that image was built from is recorded in `~/fitch-releases/deployments.log` (step 10 of a release). If the log has no entry yet, compare `IMAGE_CREATED` with the release history.
+
+### Stop all writers
+
+The API is the only process that writes to the database and the image files, apart from the [image cleanup command](#cleanup-command) if it's scheduled.
+
+```bash
+crontab -l > "$RELEASE_DIR/crontab.before" 2>/dev/null || : > "$RELEASE_DIR/crontab.before"
+grep -v 'backend.image_cleanup' "$RELEASE_DIR/crontab.before" | crontab -     # pause scheduled cleanup
+docker compose stop api
+```
+
+Then check that nothing can write any more:
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+RUNNING=$(docker ps --quiet --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=api")
+[ -z "$RUNNING" ] || fail "api containers (including one-off 'docker compose run' containers) are still running"
+if pgrep -f backend.image_cleanup > /dev/null; then fail "an image cleanup process is running"; fi
+SESSIONS=$(docker compose exec -T db psql -U fitch -d fitch -Atc \
+  "SELECT count(*) FROM pg_stat_activity WHERE datname = 'fitch' AND pid <> pg_backend_pid()")
+[ "$SESSIONS" = 0 ] || fail "$SESSIONS other database sessions are still open"
+echo "all writers stopped"
+EOF
+```
+
+PostgreSQL itself keeps running: the backup needs it. **Writers stay stopped until the backup has been created and verified.**
+
+**When to resume:**
+- **Standalone backup:** after [verification](#verify-the-backup) passes, run `docker compose start api`, then `crontab "$RELEASE_DIR/crontab.before"`, then the health check.
+- **Release:** resume only at [step 8](#8-start-the-new-version) of the release.
+
+### Coordinated backup
+
+The one backup procedure, used both on its own and in step 5 of a release. Requirements:
+- `deployment.env` exists ([Identify the running deployment](#identify-the-running-deployment));
+- **[all writers are stopped](#stop-all-writers).**
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+[ -z "$(docker ps --quiet --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=api")" ] \
+  || fail "the API is running: stop all writers first"
+umask 077
+B="$RELEASE_DIR/backup"
+mkdir "$B"                                           # fails rather than overwrite an existing backup
+STARTED=$(date -u +%FT%TZ)
+docker compose exec -T db pg_dump -U fitch -d fitch --format=custom > "$B/db.dump"
+[ -s "$B/db.dump" ] || fail "the database dump is empty"
+docker run --rm -v "$IMAGE_VOLUME:/data:ro" -v "$B:/backup" --entrypoint sh postgres:16 -euc \
+  "tar --numeric-owner -czpf /backup/images.tar.gz -C /data . && chown $(id -u):$(id -g) /backup/images.tar.gz && chmod 600 /backup/images.tar.gz"
+cp .env "$B/env"                                     # the production secrets needed to recover the deployment
+cp compose.yaml Caddyfile "$B/"
+cat > "$B/MANIFEST" <<MANIFEST
+started_utc=$STARTED
+finished_utc=$(date -u +%FT%TZ)
+project=$PROJECT
+image_volume=$IMAGE_VOLUME
+db_volume=$DB_VOLUME
+running_image_id=$RUNNING_IMAGE_ID
+db_revision=$DB_REVISION
+checkout_commit=$CHECKOUT_COMMIT
+MANIFEST
+(cd "$B" && sha256sum db.dump images.tar.gz env compose.yaml Caddyfile MANIFEST > SHA256SUMS)
+chmod 600 "$B"/*
+ls -l "$B"
+EOF
+```
+
+- The `postgres:16` image is already on the Droplet. It's used here for GNU `tar`, which keeps numeric owners and permissions: image files are owned by uid `10001` with mode `0640`, and the directory has mode `0750`.
+- `env` is the production `.env`. It's the most sensitive file in the set. Alternatively, keep `POSTGRES_PASSWORD` and `JWT_SECRET_KEY` in a password manager and delete `env` from off-Droplet copies, **but then restoring requires those values.**
+
+### Verify the backup
+
+Checks the files are intact and readable, and that the database and image archive are consistent: **every image the database references is in the archive.** Run it while writers are still stopped, so the live database still equals the dump.
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+B="$RELEASE_DIR/backup"
+(cd "$B" && sha256sum --check --strict SHA256SUMS)
+docker compose exec -T db pg_restore --list < "$B/db.dump" > "$B/db.toc" || fail "the database dump isn't readable"
+docker run --rm -v "$B:/backup:ro" --entrypoint tar postgres:16 -tzf /backup/images.tar.gz \
+  | sed -e 's#^\./##' -e '/^$/d' | sort > "$B/images.list" || fail "the image archive isn't readable"
+docker compose exec -T db psql -U fitch -d fitch -Atc \
+  "SELECT image_key FROM clothing_items WHERE image_key IS NOT NULL ORDER BY 1" > "$B/referenced-keys"
+MISSING=$(grep -vxF -f "$B/images.list" "$B/referenced-keys" || true)
+[ -z "$MISSING" ] || fail "$(printf '%s\n' "$MISSING" | wc -l) referenced image(s) are missing from the archive"
+echo "backup verified: $(wc -l < "$B/referenced-keys") referenced images, $(wc -l < "$B/images.list") archive entries"
+EOF
+```
+
+Archive entries that nothing references (orphans) are harmless; the [cleanup command](#cleanup-command) reports them.
 
 ### Store backups off the Droplet
 
-A backup on the same disk doesn't protect against losing the Droplet. Copy it to secure storage you control, from your own machine:
+A backup on the Droplet's own disk doesn't survive losing the Droplet. From your own machine:
 
 ```bash
-scp -r <user>@<droplet>:~/fitch-backups/ ./fitch-backups/
+scp -r <user>@<droplet>:fitch-releases/<RELEASE>/backup ./fitch-backup-<RELEASE>
+(cd ./fitch-backup-<RELEASE> && sha256sum --check --strict SHA256SUMS)
 ```
 
-Then check `sha256sum -c` again locally. Enabling DigitalOcean Droplet backups is an additional option, not a replacement. Keep the backups encrypted or access-restricted, and delete old ones according to a retention plan.
+- Keep the copy on encrypted, access-restricted storage. It contains the production `.env` unless you removed it.
+- Delete old backups according to a retention plan.
+- DigitalOcean Droplet backups are an additional safeguard, not a replacement, because they aren't coordinated with the API.
 
 ### Restore
 
-Restore both parts from the **same** timestamp:
+Restores the database and the images **from one backup set** into the running deployment. Destructive, so:
+- **Rehearse it first:** [Restoration rehearsal](#restoration-rehearsal) is required before relying on this in production.
+- **Keep the API and all writers stopped** from start to finish. **If any step fails, stop and don't start the API.**
+
+**1. Prepare.** Start a new release directory ([How the procedures are run](#how-the-procedures-are-run)), [identify the deployment](#identify-the-running-deployment) (it works with the API stopped) and [stop all writers](#stop-all-writers). Then set `RESTORE_FROM` to the backup set's directory on the Droplet, copying it back first if needed, and check it:
 
 ```bash
-docker compose stop api
-docker compose exec -T db pg_restore --clean --if-exists -U fitch -d fitch < ~/fitch-backups/db_STAMP.dump
-docker run --rm -v fitch_image_data:/data -v ~/fitch-backups:/backup alpine sh -c "find /data -mindepth 1 -delete && tar xzf /backup/images_STAMP.tar.gz -C /data && chown -R 10001 /data"
-docker compose start api
-docker compose run --rm api python -m backend.image_cleanup     # should report nothing to fix
+export RESTORE_FROM=~/fitch-releases/<RELEASE>/backup      # the backup set to restore
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+(cd "$RESTORE_FROM" && sha256sum --check --strict SHA256SUMS)          # db.dump and images.tar.gz from the same set
+grep -qx "project=$PROJECT" "$RESTORE_FROM/MANIFEST" || fail "the backup is from another Compose project"
+grep -qx "image_volume=$IMAGE_VOLUME" "$RESTORE_FROM/MANIFEST" || fail "the backup's image volume differs"
+cat "$RESTORE_FROM/MANIFEST"
+EOF
 ```
 
-**Test restores away from production** when possible: on a disposable machine or a local Docker setup, restore into a fresh `postgres:16` container, run `alembic current`, and start the API against it. Never test a restore on the production database.
+**2. Keep the current state as a recovery point.** Run [Coordinated backup](#coordinated-backup) and [Verify the backup](#verify-the-backup) into the new release directory, so the restore itself can be undone. If the current database can't be dumped, note that, and continue only if you accept there's no way back.
+
+**3. Restore the database**, all or nothing:
+
+```bash
+bash -euo pipefail <<'EOF'
+cd ~/Fitch
+docker compose exec -T db pg_restore --clean --if-exists --single-transaction --exit-on-error \
+  -U fitch -d fitch < "$RESTORE_FROM/db.dump"
+docker compose exec -T db psql -U fitch -d fitch -Atc 'SELECT version_num FROM alembic_version'
+grep '^db_revision=' "$RESTORE_FROM/MANIFEST"                         # must match the line above
+EOF
+```
+
+`--single-transaction` with `--exit-on-error` either restores everything or nothing: on any error the database stays as it was.
+
+**4. Stage and check the images**, without touching the live volume:
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+STAGE="${PROJECT}_image_restore_$(basename "$RELEASE_DIR")"
+docker volume create "$STAGE" > /dev/null
+echo "STAGE=$STAGE" >> "$RELEASE_DIR/deployment.env"
+docker run --rm -v "$STAGE:/stage" -v "$RESTORE_FROM:/backup:ro" --entrypoint tar postgres:16 \
+  --numeric-owner -xzpf /backup/images.tar.gz -C /stage
+docker run --rm -v "$STAGE:/stage:ro" --entrypoint sh postgres:16 -c 'cd /stage && ls -A' | sort > "$RELEASE_DIR/staged.list"
+docker compose exec -T db psql -U fitch -d fitch -Atc \
+  "SELECT image_key FROM clothing_items WHERE image_key IS NOT NULL ORDER BY 1" > "$RELEASE_DIR/restored-keys"
+MISSING=$(grep -vxF -f "$RELEASE_DIR/staged.list" "$RELEASE_DIR/restored-keys" || true)
+[ -z "$MISSING" ] || fail "staged images don't cover the restored database"
+echo "staged: $(wc -l < "$RELEASE_DIR/staged.list") files for $(wc -l < "$RELEASE_DIR/restored-keys") referenced images"
+EOF
+```
+
+**5. Replace the live images** with the checked staging copy, then confirm both are identical:
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+docker run --rm -v "$STAGE:/stage:ro" -v "$IMAGE_VOLUME:/data" --entrypoint sh postgres:16 -euc \
+  'find /data -mindepth 1 -delete && cp -a /stage/. /data/ && chown 10001 /data && chmod 750 /data'
+SUMS='cd "$0" && find . -type f -exec sha256sum {} + | sort'
+LIVE=$(docker run --rm -v "$IMAGE_VOLUME:/data:ro" --entrypoint sh postgres:16 -c "$SUMS" /data)
+STAGED=$(docker run --rm -v "$STAGE:/stage:ro" --entrypoint sh postgres:16 -c "$SUMS" /stage)
+[ "$LIVE" = "$STAGED" ] || fail "the live image volume doesn't match the staged copy"
+docker volume rm "$STAGE" > /dev/null
+echo "images restored: $(printf '%s\n' "$LIVE" | grep -c . || true) files"
+EOF
+```
+
+File ownership and modes come from the archive (`--numeric-owner`, `-p`, `cp -a`): files are uid `10001`, mode `0640`; the directory is uid `10001`, mode `0750`.
+
+**6. Check compatibility before starting.** Use the image that will run, which is the one currently tagged for the `api` service:
+
+```bash
+docker compose run --rm --no-deps api alembic current    # the revision this version expects, marked "(head)"
+docker compose run --rm --no-deps api alembic check      # "No new upgrade operations detected."
+docker compose run --rm --no-deps api python -m backend.image_cleanup   # dry run: exit 0, nothing to fix
+```
+
+If the restored revision is older than this version's head, either [roll back the application](#roll-back-the-application) to the version that matches the backup, or run the release's migrations ([step 6](#6-apply-migrations)), then repeat these checks.
+
+**7. Start and verify:** `docker compose up -d --no-build --wait --wait-timeout 180 api`, then the [health check and smoke test](#9-health-check-and-smoke-test), then restore the cron entries.
+
+**If only part of a restore succeeds:**
+
+| Situation | Meaning | What to do |
+| --- | --- | --- |
+| Step 3 failed | Database unchanged (transaction rolled back); images untouched | Nothing to undo. Investigate and retry, or abandon: `docker compose start api` |
+| Step 3 succeeded, step 4 or 5 failed | **Database restored, images not (or partly)** | Keep the API offline. Retry steps 4–5 from the same backup set. If the archive itself is unusable, restore the step 2 recovery backup instead (database and images), which returns everything to the state before the restore |
+| Step 5 verification failed | Live images don't match the staged copy | Keep offline. Re-run step 5; if it keeps failing, check disk space (`df -h /`) and restore from the recovery backup |
+| Step 6 checks failed | Data restored, but this version doesn't match it | Keep offline. Use the application version that matches the backup ([roll back](#roll-back-the-application)) or migrate forward, then re-check |
+
+### Restoration rehearsal
+
+**Required before relying on the release, backup or restore procedures in production.** These procedures haven't been executed end to end yet. Rehearse on a **disposable Docker host**, never on the production Droplet's project:
+
+1. Clone the release commit into a directory such as `fitch-rehearsal`, which makes a different Compose project. Create a throwaway `.env`.
+2. Run `docker compose build`, then `docker compose run --rm api alembic upgrade head`, then `docker compose up -d --wait db api`. **Never start Caddy.**
+3. Create data with the [walkthrough](docs/api.md#end-to-end-walkthrough), and register smoke accounts with `scripts/smoke_test.py --register --base-url http://127.0.0.1:8000`. Include at least one uploaded image.
+4. Run [Identify](#identify-the-running-deployment), [Stop all writers](#stop-all-writers), [Coordinated backup](#coordinated-backup) and [Verify](#verify-the-backup), using `cd` into the rehearsal directory instead of `~/Fitch`.
+5. Change the data (delete an item with an image, add another), then [Restore](#restore) steps 1–7 from the backup.
+6. Confirm the data and images match the backup, `image_cleanup` reports nothing to fix, and the smoke test passes. Also practice a failure, for example a corrupted copy of `db.dump`: step 3 must fail and leave the database unchanged.
+7. Rehearse a release with a rollback ([Roll back the application](#roll-back-the-application)).
+
+Record the date, commit and any corrections to this README. Until this is done, treat these procedures as untested.
 
 ## Troubleshooting
 

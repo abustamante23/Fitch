@@ -6,7 +6,8 @@ Pydantic schemas are the source of truth. The documentation conventions these te
 - Each endpoint in docs/api.md has a heading "### <METHOD> <path>", using FastAPI's path template,
   followed by "**Authentication:** required|none" and "**Success:** `<code>`" lines.
 - JSON examples are fenced as ```json request / response / error / item.
-- README.md "Environment variables" has one table row per variable, starting with "| `NAME` |".
+- README.md "Environment variables" has a table row per variable (or group of related variables),
+  whose first cell lists the names: "| `NAME` |" or "| `NAME_1`, `NAME_2` |".
 
 Framework routes (/docs, /redoc, /openapi.json, /docs/oauth2-redirect) aren't API endpoints and are
 not expected in docs/api.md.
@@ -206,7 +207,8 @@ def configured_variables():
     """Variables the code, Compose file and .env.example actually use."""
     names = set()
     python_files = [*ROOT.joinpath("backend").glob("*.py"), ROOT / "alembic" / "env.py",
-                    *ROOT.joinpath("tests").glob("*.py"), *ROOT.joinpath(".github", "scripts").glob("*.py")]
+                    *ROOT.joinpath("tests").glob("*.py"), *ROOT.joinpath(".github", "scripts").glob("*.py"),
+                    *ROOT.joinpath("scripts").glob("*.py")]
     read = re.compile(r"""(?:getenv|environ\.get|env\.get)\(\s*["']([A-Z][A-Z0-9_]+)["']|environ\[\s*["']([A-Z][A-Z0-9_]+)["']\s*\]""")
     for path in python_files:
         if path.name == "test_docs.py":
@@ -222,7 +224,10 @@ def documented_variables():
     text = README.read_text(encoding="utf-8")
     section = text[text.index("## Environment variables"):]
     section = section[: section.index("\n## ", 1)]
-    return set(re.findall(r"^\| `([A-Z][A-Z0-9_]+)` \|", section, re.M))
+    names = set()
+    for cell in re.findall(r"^\| ((?:`[A-Z][A-Z0-9_]+`(?:, )?)+) \|", section, re.M):  # one or more names per row
+        names |= set(re.findall(r"`([A-Z][A-Z0-9_]+)`", cell))
+    return names
 
 
 def test_every_environment_variable_is_documented():

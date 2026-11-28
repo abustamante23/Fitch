@@ -1,60 +1,209 @@
 # Fitch (Digital Wardrobe)
 
-Backend for Digital Wardrobe using FastAPI, SQLAlchemy, PostgreSQL/SQLite, JWT auth, and Alembic migrations.
+Fitch is an Android app for managing a clothing wardrobe and getting outfit suggestions. This repository holds the Android app (`app/`) and its **backend**, a FastAPI service.
 
-## Setup
+This README covers the backend: architecture, setup, configuration, testing, deployment and operations. The endpoint reference is in **[docs/api.md](docs/api.md)**. The current status and audit history are in [docs/backend-status.md](docs/backend-status.md).
 
-1. Install dependencies:
+## Contents
 
-```bash
-pip install -r requirements.txt
+- [Overview](#overview)
+- [Architecture](#architecture)
+- [Prerequisites](#prerequisites)
+- [Quickstart](#quickstart)
+- [Environment variables](#environment-variables)
+- [Databases and migrations](#databases-and-migrations)
+- [Authentication and JWT configuration](#authentication-and-jwt-configuration)
+- [API summary](#api-summary) (stub sections that link to [docs/api.md](docs/api.md))
+- [Image storage](#image-storage)
+- [Run with Docker Compose](#run-with-docker-compose)
+- [Tests](#tests)
+- [Continuous integration](#continuous-integration)
+- [DigitalOcean deployment](#digitalocean-deployment)
+- [Releasing an update](#releasing-an-update)
+- [Backup and restore](#backup-and-restore)
+- [Troubleshooting](#troubleshooting)
+- [Known limitations](#known-limitations)
+
+## Overview
+
+The backend is what the Android app talks to. It provides:
+
+- **Accounts:** registration, login with JWT access tokens, password changes.
+- **Wardrobe items:** each user's clothing (category, color, pattern, formality, warmth, waterproof, laundry status), with input validation.
+- **Images:** clothing photos uploaded to the server. They're validated, stripped of metadata, stored on a persistent volume, and served only to their owner.
+- **Outfit generation:** ranked TOP + BOTTOM + SHOES recommendations from the user's clean items, using a deterministic scoring engine (color harmony, patterns, formality).
+- **Saved outfits:** named outfits that stay consistent when wardrobe items are deleted.
+
+Every resource belongs to one user, and other users' data is never visible: it returns `404`.
+
+## Architecture
+
+### Production (from `compose.yaml` and `Caddyfile`)
+
+```text
+ Android app
+     |  HTTPS  https://api.fitch.live   (TCP 443; HTTP/3 over UDP 443 optional; TCP 80 for certificates and redirect)
+     v
++------------------- DigitalOcean Droplet (Docker Compose) --------------------+
+|  caddy (caddy:2)              TLS certificates in the caddy_data volume      |
+|     | reverse_proxy api:8000  (compose network)                              |
+|     v                                                                        |
+|  api (built from Dockerfile)  FastAPI + Uvicorn, 1 worker, non-root (uid 10001)
+|     |  published only on 127.0.0.1:8000 on the host, never publicly          |
+|     |-- SQLAlchemy --> db (postgres:16)   database/user "fitch",             |
+|     |                  data in postgres_data, no host port                   |
+|     '-- files -------> /data/images      image_data volume                   |
++------------------------------------------------------------------------------+
 ```
 
-2. Create local env file:
+- **Caddy** terminates HTTPS for `api.fitch.live` with automatic Let's Encrypt certificates, compresses responses (`zstd`, `gzip`) and proxies to the API. It's the only public entry point.
+- **FastAPI** (`backend/`) serves the REST API. Authentication is stateless JWTs (`Authorization: Bearer`). The API validates its configuration at startup and refuses to start if it's insecure or invalid.
+- **PostgreSQL 16** stores users, items, image keys (not image bytes) and saved outfits. **Alembic** owns the schema. Migrations are run explicitly; the API never runs them on startup.
+- **Image files** live on the `image_data` volume. The database stores only each file's generated name.
+- **Health checks:** Compose checks `db` with `pg_isready` and `api` with `GET /health`.
+
+### Local development
+
+The same FastAPI app runs with `uvicorn` against SQLite (`Fitch.db`) or a local PostgreSQL. Images go to `./data/images`.
+
+### Backend module map
+
+| File | Responsibility |
+| --- | --- |
+| `backend/main.py` | Creates the FastAPI app, includes the routers, defines `GET /health`, adds the upload size-limit middleware |
+| `backend/db.py` | Loads `.env`, reads `DATABASE_URL`, creates the SQLAlchemy engine and sessions |
+| `backend/models.py` | SQLAlchemy models: `User`, `ClothingItem`, `Outfit`, `OutfitItem` |
+| `backend/schemas.py` | Pydantic request and response schemas, including item validation rules |
+| `backend/auth.py` | JWT settings validation, Argon2 password hashing, token creation and verification, `get_current_user` |
+| `backend/routes_auth.py` | `/auth/*`: register, login, current user, password change |
+| `backend/routes_items.py` | `/items*`: item CRUD, laundry status, images, outfit generation, item deletion with outfit cleanup |
+| `backend/routes_outfits.py` | `/outfits*`: saved outfit CRUD |
+| `backend/images.py` | Image settings, upload validation and normalization, storage keys, file I/O |
+| `backend/image_cleanup.py` | CLI that finds and fixes orphaned or missing image files |
+| `backend/outfit_engine.py` | Builds and ranks TOP × BOTTOM × SHOES combinations |
+| `backend/scoring.py` | Outfit scoring rules |
+| `backend/colors.py` | Resolves color names and hex values to `#RRGGBB` for scoring |
+| `alembic/` | Migrations (`alembic/versions/`); `env.py` takes the URL from `backend.db` |
+| `tests/` | The backend test suite (see [Tests](#tests)) |
+
+### Technology stack
+
+Python 3.12, FastAPI, Uvicorn, SQLAlchemy 2, Pydantic 2, Alembic, PostgreSQL 16 (Psycopg 3) or SQLite, PyJWT, argon2-cffi, Pillow, Docker Compose, Caddy 2. Dependencies are listed in `requirements.txt` (runtime) and `requirements-dev.txt` (adds `pytest` and `httpx`).
+
+## Prerequisites
+
+| Use | You need |
+| --- | --- |
+| Local development with SQLite (the quickest start) | Git, **Python 3.12** (the version in the `Dockerfile` and CI; the suite also passes on 3.13) |
+| Local development with PostgreSQL | The above plus **PostgreSQL 16**: a local install, or Docker to run `postgres:16` |
+| Running the full Docker stack | Docker Engine and the Docker Compose v2 plugin |
+| Running the PostgreSQL tests | A **disposable, empty** PostgreSQL 16 database (see [Tests](#tests)) |
+
+On Windows, use PowerShell or Git Bash. Where commands differ, both are shown. **Install Python from [python.org](https://www.python.org/downloads/windows/), not the Microsoft Store.** The test fixtures start `python -m alembic` in a subprocess, and with the Store build that subprocess runs outside the virtualenv, so every database test fails with `No module named alembic.__main__`.
+
+## Quickstart
+
+Run every command from the repository root: the default SQLite path `./Fitch.db` is relative to the current directory.
+
+**1. Clone the repository**
 
 ```bash
-cp .env.example .env
+git clone https://github.com/abustamante23/Fitch.git && cd Fitch
 ```
 
-PowerShell:
+**2. Create and activate a virtual environment**
+
+```bash
+python3 -m venv .venv          # Windows: py -3.12 -m venv .venv
+source .venv/bin/activate      # Git Bash on Windows: source .venv/Scripts/activate
+```
 
 ```powershell
-Copy-Item .env.example .env
+.venv\Scripts\Activate.ps1     # Windows PowerShell. If scripts are blocked: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 ```
 
-3. Generate a JWT signing secret and configure the env vars in `.env`:
+**3. Install the dependencies.** `requirements-dev.txt` includes `requirements.txt` plus the test tools:
+
+```bash
+pip install -r requirements-dev.txt
+```
+
+**4. Create `.env` from the template.** `.env` is gitignored; never commit it.
+
+```bash
+cp .env.example .env           # PowerShell: Copy-Item .env.example .env
+```
+
+**5. Generate a JWT secret** and paste it after `JWT_SECRET_KEY=` in `.env`. The template leaves it empty on purpose, so the API won't start until you set one.
 
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(64))"
 ```
 
+**6. Choose a database.** The template uses SQLite (`DATABASE_URL=sqlite:///./Fitch.db`), so nothing more is needed. For PostgreSQL, see [Local PostgreSQL](#local-postgresql) and change `DATABASE_URL`.
+
+**7. Create the schema**
+
+```bash
+python -m alembic upgrade head
+python -m alembic current      # should end with "(head)"
+```
+
+**8. Start the API**
+
+```bash
+uvicorn backend.main:app --reload
+```
+
+**9. Check it:** `http://127.0.0.1:8000/health` returns `{"status":"ok"}`.
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+In PowerShell, use `curl.exe` (plain `curl` is a different command there).
+
+**10. Explore the API** at `http://127.0.0.1:8000/docs` (Swagger UI) or `/redoc`. For a complete session from the command line, see the [walkthrough](docs/api.md#end-to-end-walkthrough).
+
+If the API doesn't start, see [Troubleshooting](#troubleshooting).
+
+## Environment variables
+
+The backend reads its configuration from environment variables, or from a `.env` file in the repository root. Values already in the environment take precedence over `.env`. Everything is validated at startup: invalid values stop the API with a clear error, and secrets are never printed.
+
+| Variable | Purpose | Required | Default | Accepted values and validation | Used in | Security |
+| --- | --- | --- | --- | --- | --- | --- |
+| `DATABASE_URL` | SQLAlchemy URL for the app and Alembic | No | `sqlite:///./Fitch.db` | `sqlite:///<path>` or `postgresql+psycopg://user:password@host:5432/db`. **If unset, the app and Alembic silently use SQLite**: check with `python -m alembic current` before migrating | Local, tests (set by the test fixtures). In production, Compose builds it (see below) | Contains the database password. Keep it only in `.env` or the environment |
+| `JWT_SECRET_KEY` | Signs and verifies access tokens | **Yes** | none | At least 32 bytes for HS256 (48 for HS384, 64 for HS512). No surrounding whitespace, not a known placeholder (rejects values containing `CHANGE_ME`, `EXAMPLE`, `REPLACE_WITH`, …), not repetitive (fewer than 10 distinct characters). Otherwise the API exits with `JWTConfigError` | All | **Secret.** Generate per environment; rotating it logs every user out |
+| `JWT_ALGORITHM` | Token signing algorithm | No | `HS256` | `HS256`, `HS384` or `HS512` (any case). `none` and asymmetric algorithms are rejected | All (Compose sets `HS256`) | |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | Access token lifetime | No | `60` | Whole number from 1 to 10080 (7 days) | All (Compose sets `60`) | Longer lifetimes widen the exposure of a stolen token |
+| `IMAGE_STORAGE_DIR` | Where uploaded images are stored | No | `./data/images` in the repository | Any writable directory; created at startup. Otherwise `ImageConfigError` | Local (default), production (`/data/images`, the `image_data` volume) | Images are private; don't serve this directory directly |
+| `MAX_IMAGE_UPLOAD_BYTES` | Upload size limit | No | `5242880` (5 MiB) | Whole number from 1 to 52428800 (50 MiB). Otherwise `ImageConfigError` | All (a Compose substitution with the same default) | |
+| `IMAGE_STORAGE_REQUIRE_MOUNT` | Refuse to start unless `IMAGE_STORAGE_DIR` is a mounted volume | No | `false` | `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`). Otherwise `ImageConfigError` | Production (Compose sets `true`) | Prevents images from silently being written into a disposable container filesystem |
+| `POSTGRES_PASSWORD` | Password of the production `fitch` database user. Compose passes it to the `db` container and builds `DATABASE_URL` from it | **Yes** for Compose | none (Compose refuses to start without it) | **URL-safe characters only** (no `@ : / # ?`), because it's embedded in `DATABASE_URL`. `secrets.token_urlsafe(32)` output is safe | Docker Compose only | **Secret.** In the server-side `.env` only |
+| `TEST_POSTGRES_URL` | Enables the PostgreSQL tests | No | unset (those tests are skipped) | URL of an **empty, disposable** PostgreSQL database. The tests refuse to run if it has tables, and leave it empty | Tests, CI | **Never** point it at production or a database with data you need. Set it in the shell, not in `.env` |
+| `SMOKE_BASE_URL` | Base URL for `.github/scripts/compose_smoke.py` | No | `http://127.0.0.1:8000` | URL | CI only | |
+| `FITCH_SMOKE_EMAIL`, `FITCH_SMOKE_PASSWORD`, `FITCH_SMOKE_EMAIL_2`, `FITCH_SMOKE_PASSWORD_2` | Credentials of the two dedicated smoke-test accounts for `scripts/smoke_test.py` | No (prompted for if unset) | none | Any; passed to the API as JSON, never printed | The operator's shell when running the smoke test; the tests set their own | **Passwords:** set them only for one shell session with `read -rs` (see [Production smoke test](#production-smoke-test)), never in `.env` or a file in the repository |
+| `COMPOSE_PROJECT_NAME` | Docker Compose project name, which prefixes volume names (`<project>_image_data`) | No | The directory name, lowercased (`fitch` for a `Fitch` clone) | Compose project name | CI sets a unique one per run; leave unset in production | Changing it in production points Compose at **new, empty volumes** |
+
+### Local SQLite
+
+The `.env.example` default. Nothing to install:
+
 ```env
 DATABASE_URL=sqlite:///./Fitch.db
-JWT_SECRET_KEY=<paste the generated value here>
-JWT_ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=60
 ```
 
-`.env.example` ships with an empty `JWT_SECRET_KEY` on purpose, so the API won't start until you set your own. See [JWT secret configuration](#jwt-secret-configuration) for the rules.
+### Local PostgreSQL
 
-For PostgreSQL, use a Psycopg SQLAlchemy URL:
-
-```env
-DATABASE_URL=postgresql+psycopg://app_user:password@localhost:5432/digital_wardrobe
-```
-
-> **Note:** if `DATABASE_URL` is not set (in the environment or `.env`), the app and Alembic silently fall back to `sqlite:///./Fitch.db`. Run `python -m alembic current` and check which database it connects to before running migrations.
-
-## PostgreSQL Initialization
-
-Create a database and an owning role once per environment. Using `psql` as a PostgreSQL superuser:
+Create a role and database once, as a PostgreSQL superuser (`psql`):
 
 ```sql
 CREATE ROLE app_user WITH LOGIN PASSWORD 'choose-a-strong-password';
 CREATE DATABASE digital_wardrobe OWNER app_user;
 ```
 
-For local development, Docker works as well:
+Or run PostgreSQL 16 in Docker:
 
 ```bash
 docker run -d --name fitch-postgres \
@@ -63,307 +212,157 @@ docker run -d --name fitch-postgres \
   -p 127.0.0.1:5432:5432 -v fitch-pgdata:/var/lib/postgresql/data postgres:16
 ```
 
-Then set `DATABASE_URL` to match, and create the schema with `python -m alembic upgrade head`. Don't create tables manually; Alembic owns the schema.
+Then set this in `.env` and run `python -m alembic upgrade head`:
 
-## Database Migrations (Alembic)
-
-All schema changes are managed through Alembic.
-
-Run all pending migrations:
-
-```bash
-python -m alembic upgrade head
+```env
+DATABASE_URL=postgresql+psycopg://app_user:choose-a-strong-password@127.0.0.1:5432/digital_wardrobe
 ```
 
-Check current revision:
+### Production (Docker Compose)
+
+Production uses the database **`fitch`** and the user **`fitch`**, both fixed in `compose.yaml`.
+- The server-side `.env` next to `compose.yaml` provides only `POSTGRES_PASSWORD` and `JWT_SECRET_KEY` (see [Run with Docker Compose](#run-with-docker-compose)).
+- Compose builds `DATABASE_URL=postgresql+psycopg://fitch:${POSTGRES_PASSWORD}@db:5432/fitch`. It also sets `JWT_ALGORITHM=HS256`, `ACCESS_TOKEN_EXPIRE_MINUTES=60`, `IMAGE_STORAGE_DIR=/data/images` and `IMAGE_STORAGE_REQUIRE_MOUNT=true`.
+- `${VAR:?…}` makes Compose stop with an error if `POSTGRES_PASSWORD` or `JWT_SECRET_KEY` is missing.
+- `.env` never goes into the image: `.dockerignore` excludes it.
+
+## Databases and migrations
+
+All schema changes go through Alembic. Don't create or change tables manually.
 
 ```bash
-python -m alembic current
-python -m alembic history
+python -m alembic upgrade head     # apply all migrations
+python -m alembic current          # current revision; "(head)" when up to date
+python -m alembic history          # all revisions
+python -m alembic check            # "No new upgrade operations detected." when models and migrations agree
 ```
+
+Revisions: `20261013_0001` (initial schema) → `20261029_0002` (`users.updated_at`) → `20261124_0003` (image keys).
 
 ### `users.updated_at` migration note
 
-The `users.updated_at` column is managed by Alembic revision `20261029_0002`.
-
-If your database already has `users.updated_at` from the previously used standalone SQL script, the Alembic migration safely detects the existing column, validates its type, backfills null values, and enforces the expected non-null final state.
+Revision `20261029_0002` manages `users.updated_at`. If a database already has that column from the old standalone SQL script, the migration detects it, validates its type, fills null values and enforces the final non-null state.
 
 ### Upgrading an existing database
 
-Use this for any database that already holds data, including a development database still at `20261013_0001`:
+For any database that already holds data:
 
 1. **Back up first:**
    ```bash
-   pg_dump --format=custom --file=backup_$(date +%Y%m%d_%H%M).dump "postgresql://app_user:PASSWORD@HOST:5432/digital_wardrobe"
+   pg_dump --format=custom --file="backup_$(date +%Y%m%d_%H%M).dump" "postgresql://app_user:PASSWORD@HOST:5432/digital_wardrobe"
    ```
-2. **Check where it is:** `python -m alembic current` (with `DATABASE_URL` pointing at that database).
+   In production, use [Backup and restore](#backup-and-restore).
+2. **Check where it is:** `python -m alembic current`, with `DATABASE_URL` pointing at that database.
 3. **Upgrade:** `python -m alembic upgrade head`.
-4. **Verify:**
-   - `python -m alembic current` should print the latest revision followed by `(head)`.
-   - `python -m alembic check` should print `No new upgrade operations detected.`
+4. **Verify:** `alembic current` ends with `(head)`, and `alembic check` reports no changes.
 
-**Never drop, truncate, or recreate an existing database to work around a migration failure.** Stop, keep the backup, and fix the migration instead. To restore the backup: `pg_restore --clean --if-exists --dbname=... backup_file.dump`.
+**Never drop, truncate or recreate an existing database to work around a migration failure.** Stop, keep the backup, and fix the migration. To restore: `pg_restore --clean --if-exists --dbname=... backup_file.dump`.
 
-### Development vs. production procedure
+### Changing the schema
 
-**Development** (changing the schema):
-1. Change the SQLAlchemy models in `backend/models.py`.
+1. Change the models in `backend/models.py`.
 2. Generate a migration: `python -m alembic revision --autogenerate -m "short description"`.
-3. **Review the generated file** in `alembic/versions/`; autogenerate can miss or misdetect changes (e.g. renames, server defaults, data backfills).
+3. **Review the generated file.** Autogenerate can miss or misdetect changes, such as renames, server defaults and data backfills.
 4. Apply it locally (`python -m alembic upgrade head`) and run the tests. `tests/test_migrations.py` fails if the models and migrations disagree.
 5. Commit the model change and the migration together.
 
-**Production / shared environments** (applying migrations):
-1. Back up the database (see above).
-2. Deploy the new code, then run `python -m alembic upgrade head` once, before starting the new API version. With Docker, follow [Run with Docker Compose](#run-with-docker-compose).
-3. Verify with `python -m alembic current` and `python -m alembic check`, then smoke-test `GET /health` and a login.
-4. If the upgrade fails, don't start the new API version; restore from the backup or fix the migration.
-
-## Run API
-
-```bash
-uvicorn backend.main:app --reload
-```
-
-Useful endpoints:
-
-- `http://127.0.0.1:8000/health`
-- `http://127.0.0.1:8000/docs`
-- `http://127.0.0.1:8000/redoc`
-
-## Run with Docker Compose
-
-`compose.yaml` runs three services: `api` (built from the `Dockerfile`, running as a non-root user), `db` (PostgreSQL 16, data in the `postgres_data` volume) and `caddy` (HTTPS for `api.fitch.live`, see `Caddyfile`). PostgreSQL is not published on any host port, and the API is bound to `127.0.0.1:8000`; Caddy exposes it publicly over HTTPS.
-
-Uploaded clothing images are stored in the `image_data` volume, mounted at `/data/images` in the `api` container (see [Wardrobe images](#wardrobe-images)). Compose sets `IMAGE_STORAGE_REQUIRE_MOUNT=true`, so the API refuses to start if that volume is not mounted, rather than silently writing images into the container filesystem where a rebuild would delete them.
-
-**1. Create a `.env` next to `compose.yaml`** (it's gitignored and excluded from the image by `.dockerignore`):
-
-```env
-POSTGRES_PASSWORD=<python3 -c "import secrets; print(secrets.token_urlsafe(32))">
-JWT_SECRET_KEY=<python3 -c "import secrets; print(secrets.token_urlsafe(64))">
-```
-
-`POSTGRES_PASSWORD` must contain only URL-safe characters (no `@ : / # ?`), because Compose embeds it in `DATABASE_URL`. `token_urlsafe` output is safe. Compose refuses to start if either variable is missing. On a server, `chmod 600 .env`.
-
-**2. First-time setup:**
-
-```bash
-docker compose build
-docker compose run --rm api alembic upgrade head   # starts db, waits until healthy, creates the schema
-docker compose up -d
-docker compose ps                                   # both services should become "healthy"
-```
-
-**3. Deploying an update.** Migrations are deliberately **not** run when the container starts, so a deploy can never upgrade the database without a backup:
-
-```bash
-git pull
-docker compose build
-docker compose exec -T db pg_dump -U fitch -d fitch --format=custom > backup_$(date +%Y%m%d_%H%M).dump
-docker run --rm -v fitch_image_data:/data:ro -v "$PWD":/backup alpine tar czf /backup/images_$(date +%Y%m%d_%H%M).tar.gz -C /data .
-docker compose run --rm api alembic upgrade head
-docker compose run --rm api alembic current         # should end with "(head)"
-docker compose up -d
-```
-
-The image volume is named `<project>_image_data`; the project name defaults to the directory name (`fitch` above). Check it with `docker volume ls`.
-
-> **Revision `20261124_0003` permanently deletes data.** It drops the old free-text `clothing_items.image_uri` column, whose values were client-supplied strings (Android device-local paths), not server images. The migration logs how many values it discards. **A downgrade cannot restore them**; only the database backup taken above can. See [Migration `20261124_0003` and data loss](#migration-20261124_0003-and-data-loss).
-
-If the upgrade fails, don't run `docker compose up -d`; the previous API container keeps running on the old code. Restore with `docker compose exec -T db pg_restore --clean --if-exists -U fitch -d fitch < backup_file.dump` if needed. Never remove the `postgres_data` or `image_data` volumes (`docker compose down -v`) to work around a problem.
-
-**Troubleshooting:**
-- `docker compose logs api`: a `JWTConfigError` means `JWT_SECRET_KEY` is missing or insecure (see [JWT secret configuration](#jwt-secret-configuration)).
-- The `api` health check calls `GET /health` every 30 seconds; `docker compose ps` shows `unhealthy` if it stops responding.
-- Errors about missing tables mean the migrations haven't been run.
-
-## Authentication
-
-Passwords are hashed with Argon2id and only stored as `users.password_hash`. The hash is never returned by any endpoint.
-
-Access tokens are HMAC-signed JWTs with the claims `sub` (user id), `token_type` (`access`) and `exp`. All three are required. Tokens that are expired, unsigned (`alg: none`), signed with a different key or algorithm, or that refer to a deleted user are rejected with `401`.
-
-### JWT secret configuration
-
-| Variable | Required | Rules |
-| --- | --- | --- |
-| `JWT_SECRET_KEY` | Yes | At least 32 bytes for HS256 (48 for HS384, 64 for HS512). No leading or trailing whitespace. Must not be a known placeholder (such as the old `REPLACE_WITH_SECURE_RANDOM_SECRET`) or contain template words like `CHANGE_ME` or `EXAMPLE`. Must not be repetitive. |
-| `JWT_ALGORITHM` | No (default `HS256`) | `HS256`, `HS384` or `HS512` only. `none` and asymmetric algorithms are rejected. |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | No (default `60`) | Whole number from 1 to 10080 (7 days). |
-
-These are checked when `backend.auth` is imported, so `uvicorn backend.main:app` **refuses to start** with an insecure configuration. The error is a `JWTConfigError` explaining what's wrong; it never prints the secret.
-
-Guidelines:
-- Generate the secret with `python -c "import secrets; print(secrets.token_urlsafe(64))"`. Its output only uses URL-safe characters, so it's safe in `.env` files and Docker Compose.
-- Use a different secret in every environment (local, staging, production).
-- Never commit a real secret. `.env` is gitignored; only `.env.example` (with an empty value) is tracked.
-- **Rotating the secret** (for example if it leaks) invalidates every issued token, so all users have to log in again. There's no refresh token.
-- Alembic doesn't import `backend.auth`, so migrations still run without a JWT secret.
-
-### Production / DigitalOcean deployment
-
-- Set `JWT_SECRET_KEY` on the Droplet only: in the server-side `.env` file that Docker Compose reads, or as an environment variable. Don't put it in the `Dockerfile`, `compose.yaml` or the repository, and don't give it a default value (use `${JWT_SECRET_KEY:?Set JWT_SECRET_KEY}` in Compose so a missing value fails immediately).
-- Restrict the server-side `.env` file: `chmod 600 .env`, owned by the deploy user.
-- **Existing deployments must be updated before upgrading:** if a server still uses the old placeholder value or a secret shorter than 32 bytes, the new version won't start. Generate a new secret, set it, then deploy. Existing tokens become invalid, so users log in again.
-- If the API container keeps restarting after a deploy, check `docker compose logs api` for `JWTConfigError`.
-
-### Register
-
-`POST /auth/register`
-
-```json
-{
-  "email": "example@example.com",
-  "display_name": "Example User",
-  "password": "ExamplePassword123!"
-}
-```
-
-### Login
-
-`POST /auth/login`
-
-```json
-{
-  "email": "example@example.com",
-  "password": "ExamplePassword123!"
-}
-```
-
-Response:
-
-```json
-{
-  "access_token": "SIGNED_JWT_ACCESS_TOKEN",
-  "token_type": "bearer"
-}
-```
-
-### Current User
-
-`GET /auth/me` with:
-
-```http
-Authorization: Bearer <token>
-```
-
-### Change Password (Authenticated)
-
-`PATCH /auth/password`
-
-```json
-{
-  "current_password": "ExamplePassword123!",
-  "new_password": "NewExamplePassword123!"
-}
-```
-
-Responses:
-
-- `204 No Content` success
-- `401` invalid current password
-- `400` new password equals current password
-
-`users.updated_at` is set on user creation and updates automatically when user rows change.
-
-## Wardrobe Ownership
-
-- Item and outfit endpoints require authentication.
-- Ownership is enforced by `current_user.id`.
-- Accessing another user's resources returns `404`.
-- Legacy `clothing_items.user_id IS NULL` records are preserved and not auto-assigned.
-- The owner is always the authenticated user. A `user_id` sent in `POST /items` or `PUT /items/{id}` is ignored, so an item can't be created for, or moved to, another user.
-
-## Wardrobe items
-
-All item endpoints require `Authorization: Bearer <token>`.
-
-| Method & path | Success | Errors |
-| --- | --- | --- |
-| `POST /items` | `201` with the created item | `401`; `422` invalid body |
-| `GET /items` | `200` list of the caller's items. Optional `?status=CLEAN` or `?status=DIRTY`. Stored statuses are matched ignoring case and surrounding spaces, so older rows such as `clean` are included, exactly as in outfit generation | `401`; `422` any other `status` value (the parameter itself is case-sensitive) |
-| `GET /items/{id}` | `200` with the item | `401`; `404` not found or another user's item |
-| `PUT /items/{id}` | `200` with the updated item | `401`; `404`; `422` invalid body (nothing is changed) |
-| `DELETE /items/{id}` | `204`, empty body. Also deletes the item's image file, removes the item from saved outfits and deletes outfits left empty (see [Saved outfits and item deletion](#saved-outfits-and-item-deletion)) | `401`; `404` |
-| `POST /items/{id}/clean`, `POST /items/{id}/dirty` | `200` with the item | `401`; `404` |
-| `POST /items/laundry/reset` | `200 {"message": "All items set to CLEAN"}` | `401` |
-
-`POST /items` and `PUT /items/{id}` take the same body:
-
-| Field | Required | Rules |
-| --- | --- | --- |
-| `name` | Yes | Text, 1–100 characters after removing surrounding spaces. Whitespace-only is rejected. |
-| `category` | Yes | `TOP`, `BOTTOM`, `SHOES` or `OUTERWEAR`. Any case is accepted and stored upper-case. Outfit generation uses only `TOP`, `BOTTOM` and `SHOES` (see [Outfit generation](#outfit-generation)). |
-| `primary_color` | Yes | Free text, 1–32 characters after removing surrounding spaces, stored as sent. Outfit scoring understands hex values and a list of color names (the app sends names such as `Blue`); see [Colors](#colors). Other text is accepted but scores as neutral gray. |
-| `pattern` | No (default `SOLID`) | `SOLID`, `STRIPES`, `PLAID`, `GEOMETRIC`, `FLORAL`, `GRAPHIC`, `DOTTED`, `SUBTLE` or `HERRINGBONE`. Any case, stored upper-case. |
-| `formality`, `warmth` | No (default `5`) | JSON integer from 1 to 10. `5.0`, `"5"` and `true` are rejected. |
-| `waterproof` | No (default `false`) | JSON `true` or `false`. `"true"`, `1` and `0` are rejected. |
-| `notes` | No | Text up to 500 characters. Blank becomes `null`. |
-
-Other fields are ignored, including `id`, `status`, `created_at`, `user_id` and `image_uri` (the Android app sends some of them). `status` only changes through the clean/dirty/reset routes. `PUT` replaces the item's fields with the body; a `null` or omitted `notes` keeps the existing notes.
-
-Invalid input returns FastAPI's standard `422` response, with one entry per invalid field:
-
-```json
-{"detail": [{"type": "less_than_equal", "loc": ["body", "formality"], "msg": "Input should be less than or equal to 10", "input": 11, "ctx": {"le": 10}}]}
-```
-
-These rules apply to requests only. Items stored before they existed (for example with a lowercase category) are still returned unchanged, and can be fixed with a valid `PUT`.
-
-## Wardrobe images
-
-Clothing photos are uploaded to the API and stored on the server. They are private: every image request needs the owner's JWT.
-
-### Endpoints
-
-All three require `Authorization: Bearer <token>` and only work on the caller's own items. Another user's item returns `404`, like the other item routes.
-
-| Method & path | Request | Success | Errors |
-| --- | --- | --- | --- |
-| `POST /items/{id}/image` | `multipart/form-data`, form field `file` (JPEG, PNG or WebP) | `200 {"item_id": 42, "image_uri": "/items/42/image?v=3f2a9c1b"}` | `401`; `404` item not found; `409` changed by a concurrent request (retry); `413` too large; `415` not a valid JPEG, PNG or WebP; `422` no `file` field |
-| `GET /items/{id}/image` | (none) | `200` image bytes with `Content-Type` `image/jpeg`, `image/png` or `image/webp`; `304` if `If-None-Match` matches the `ETag` | `401`; `404` item, image or file not found |
-| `DELETE /items/{id}/image` | (none) | `204`; the item is kept and its `image_uri` becomes `null` | `401`; `404` item not found or has no image |
-
-`POST` replaces any existing image. `DELETE /items/{id}` also deletes the item's image file. Every item response (`GET /items`, `GET /items/{id}`, `POST /items`, `PUT /items/{id}`, `GET /outfits/{id}`) includes `image_uri`, or `null` when the item has no image.
-
-### Requirements for the Android app
-
-- **`image_uri` is a relative URL.** Resolve it against the API base URL, `https://api.fitch.live`: `/items/42/image?v=3f2a9c1b` becomes `https://api.fitch.live/items/42/image?v=3f2a9c1b`.
-- **Image requests must include the user's JWT** (`Authorization: Bearer <token>`), like any other API call. Load images with an authenticated HTTP client, for example Glide with an OkHttp client that adds the header. The value is not a device file path, so `BitmapFactory.decodeFile` won't work.
-- The `v` parameter changes whenever the image is replaced, so cached images never go stale. Treat `image_uri` as opaque and use it exactly as returned.
-- `image_uri` is set only by the server; a value sent in `POST /items` or `PUT /items/{id}` is ignored. To add a photo to a new item, call `POST /items`, then `POST /items/{id}/image` with the returned `id`. If the upload fails, retry only the upload. Editing an item without choosing a new photo needs no image request.
-
-### How images are stored
-
-- **Validation:** the file is decoded with Pillow, and only real JPEG, PNG and WebP images are accepted. The format comes from the content, not the filename or `Content-Type`. Images over 50 megapixels are rejected before decoding.
-- **Size limit:** uploads larger than `MAX_IMAGE_UPLOAD_BYTES` (default 5 MiB) are rejected with `413` while the request is being received, without trusting `Content-Length`.
-- **Normalization:** the EXIF orientation is applied to the pixels, then the image is re-encoded **without metadata**: EXIF (including GPS location), XMP and text chunks are removed; the colour profile is kept. Images larger than 2048 px on the long side are downscaled.
-- **Filenames:** the server names every file `<random UUID>.<jpg|png|webp>`. The uploaded filename is never used or stored. Only names in exactly that format are ever read or deleted, which rules out path traversal.
-- **Database:** `clothing_items.image_key` stores only that filename. Image bytes are never stored in PostgreSQL. `image_uri` is computed from the key for each response.
-- **Location:** files are written to `IMAGE_STORAGE_DIR` (in Docker, the `image_data` volume at `/data/images`). There is no static file route; images are only served through the authenticated endpoint.
-- **Consistency:** a new file is decoded, normalized and fully written (temporary file in the same directory, `fsync`, atomic rename) before any database transaction starts. The transaction then only locks the item row (`SELECT ... FOR UPDATE`), swaps the key and commits. The previous file is deleted only after that commit succeeds, and a new file whose commit fails is deleted immediately. Concurrent uploads to the same item are serialized by the row lock, plus a compare-and-swap that keeps this correct on SQLite: the last commit wins, each replaced file is deleted exactly once, and the referenced file is never deleted.
-
-### Configuration
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `IMAGE_STORAGE_DIR` | `./data/images` in the repository (`/data/images` in Docker) | Where image files are stored. Created at startup if missing. |
-| `MAX_IMAGE_UPLOAD_BYTES` | `5242880` (5 MiB) | Maximum upload size, from 1 byte to 50 MiB. |
-| `IMAGE_STORAGE_REQUIRE_MOUNT` | `false` (`true` in Compose) | Refuse to start unless `IMAGE_STORAGE_DIR` is a mounted volume. |
-
-The API refuses to start (`ImageConfigError`) if these are invalid or the directory isn't writable. Caddy has no request body limit by default, so it passes uploads up to the API's limit unchanged. If you add a `request_body` `max_size` to the `Caddyfile`, keep it above `MAX_IMAGE_UPLOAD_BYTES`.
+In production, migrations are applied as an explicit release step, after a backup (see [Releasing an update](#releasing-an-update)).
 
 ### Migration `20261124_0003` and data loss
 
-This migration replaces the free-text `image_uri` column with `image_key`.
+This migration replaces the free-text `clothing_items.image_uri` column with `image_key`.
 
-- **Upgrading permanently deletes every existing `image_uri` value.** Those values were strings sent by clients (in practice Android device-local paths such as `/storage/emulated/0/...`), which never referred to a file on the server, so no server image is lost. The migration logs how many values it discards. Take a database backup before upgrading; it's the only copy of those values.
-- **The downgrade cannot restore the original values.** It re-creates `image_uri` and fills it only for items with a server-stored image (`/items/{id}/image?key=<image_key>`); every other row gets `NULL`. Upgrading again reads the key back from that value, so server-stored images survive a downgrade followed by an upgrade. Migrations never touch image files.
+- **Upgrading permanently deletes every existing `image_uri` value.**
+  - Those values were client-supplied strings, in practice Android device-local paths that never referred to server files.
+  - The migration logs how many it discards.
+  - The backup is the only copy of them.
+- **The downgrade can't restore them.**
+  - It re-creates `image_uri` only for items with a server-stored image (`/items/{id}/image?key=<image_key>`), and `NULL` elsewhere.
+  - Upgrading again reads the key back from that value, so server-stored images survive a downgrade followed by an upgrade.
+  - Migrations never touch image files.
+
+## Authentication and JWT configuration
+
+- **Passwords** are hashed with Argon2id and stored only as `users.password_hash`, which is never returned.
+- **Access tokens** are HMAC-signed JWTs with the required claims `sub` (user id), `token_type` (`access`) and `exp`.
+- **Rejected tokens** (`401`): expired, unsigned (`alg: none`), signed with another key or algorithm, or referring to a deleted user.
+
+How clients authenticate is in [docs/api.md](docs/api.md#authentication).
+
+### JWT secret configuration
+
+`JWT_SECRET_KEY`, `JWT_ALGORITHM` and `ACCESS_TOKEN_EXPIRE_MINUTES` are validated when `backend.auth` is imported (rules in [Environment variables](#environment-variables)). With an insecure configuration, `uvicorn backend.main:app` **refuses to start** with a `JWTConfigError` explaining the problem; the error never prints the secret.
+
+- **Generate** the secret with `python -c "import secrets; print(secrets.token_urlsafe(64))"`. The output is URL-safe, so it's safe in `.env` files and Compose.
+- **Use a different secret in every environment.** Never commit one: `.env` is gitignored, and only `.env.example`, with an empty value, is tracked.
+- **Rotating the secret** invalidates every issued token, so all users have to log in again. There's no refresh token.
+- **Alembic doesn't import `backend.auth`**, so migrations run without a JWT secret.
+
+### Secrets in production
+
+- Set `JWT_SECRET_KEY` (and `POSTGRES_PASSWORD`) only in the server-side `.env`, never in the `Dockerfile`, `compose.yaml` or the repository. `compose.yaml` uses `${JWT_SECRET_KEY:?…}`, so a missing value fails immediately.
+- Restrict the file: `chmod 600 .env`, owned by the deploy user.
+- If the API container keeps restarting after a deploy, check `docker compose logs api` for `JWTConfigError` or `ImageConfigError`.
+
+## API summary
+
+The full endpoint reference is in **[docs/api.md](docs/api.md)**: every endpoint, with request and response examples, status codes, errors and a `curl` walkthrough. FastAPI also generates `/docs`, `/redoc` and `/openapi.json` from the code.
+
+The sections below link earlier references (pull requests and issue comments) to their new places.
+
+### Wardrobe items
+
+Item endpoints, field validation and laundry status: [docs/api.md: Wardrobe items](docs/api.md#wardrobe-items).
+
+### Wardrobe images
+
+Upload, download and removal: [docs/api.md: Wardrobe images](docs/api.md#wardrobe-images). Storage and operations: [Image storage](#image-storage) below.
+
+### Requirements for the Android app
+
+[docs/api.md: Requirements for the Android app](docs/api.md#requirements-for-the-android-app): base URL, bearer tokens, relative `image_uri` values loaded with the token, the item and photo upload flow, and [using outfit recommendations in the app](docs/api.md#outfit-recommendations-in-the-app). The app currently hard-codes `http://127.0.0.1:8000/`; switching it to `https://api.fitch.live` is FE-01 (#19).
+
+### Outfit APIs
+
+Generation (`GET /items/outfits`) and saved outfits (`/outfits`): [docs/api.md: Outfit generation](docs/api.md#outfit-generation) and [docs/api.md: Saved outfits](docs/api.md#saved-outfits).
+
+### Outfit generation
+
+`GET /items/outfits` returns up to 10 ranked TOP + BOTTOM + SHOES outfits from the caller's clean items. OUTERWEAR is never used. Each outfit has a raw `score`, `item_ids` and `items` (always top, bottom, shoes by position), plus the original compatibility fields. The full contract, ordering, empty result and performance figures are in [docs/api.md: Outfit generation](docs/api.md#outfit-generation).
+
+### Colors
+
+Supported color names, aliases, hex formats and the unknown-color fallback: [docs/api.md: Colors](docs/api.md#colors).
+
+### Saved outfits and item deletion
+
+Deleting an item removes it from saved outfits and deletes outfits left empty, in one transaction. The tested concurrency behavior is in [docs/api.md: Saved outfits and item deletion](docs/api.md#saved-outfits-and-item-deletion).
+
+## Image storage
+
+Clothing images are private files on the server. The API endpoints are in [docs/api.md](docs/api.md#wardrobe-images).
+
+### How images are stored
+
+- **Validation:**
+  - Uploads are decoded with Pillow, and only real JPEG, PNG and WebP files are accepted. The format comes from the content, not the filename or `Content-Type`.
+  - Images over 50 megapixels are rejected before decoding.
+  - Uploads over `MAX_IMAGE_UPLOAD_BYTES` are rejected with `413` while being received, without trusting `Content-Length`.
+- **Normalization:**
+  - The EXIF orientation is applied, then the image is re-encoded **without metadata** (EXIF including GPS, XMP, text chunks). The color profile is kept.
+  - Images over 2048 px on the long side are downscaled.
+- **Filenames:** `<random UUID>.<jpg|png|webp>`, chosen by the server. The uploaded filename is never used. Only names in exactly that format are ever read or deleted, which rules out path traversal.
+- **Database:** `clothing_items.image_key` stores only the filename; image bytes are never stored in the database. `image_uri` is computed for each response.
+- **Location:** `IMAGE_STORAGE_DIR` (`/data/images` on the `image_data` volume in Docker). There's no static file route: images are only served through the authenticated endpoint.
+- **Consistency:**
+  - A new file is fully written (temporary file, `fsync`, atomic rename) before the database transaction. The transaction locks the item row, swaps the key and commits.
+  - The previous file is deleted only after the commit, and a new file whose commit fails is deleted immediately.
+  - Concurrent uploads to one item are serialized: the last commit wins, and no referenced file is ever deleted.
+- **Caddy:** it has no request body limit by default. If you add a `request_body` `max_size`, keep it above `MAX_IMAGE_UPLOAD_BYTES`.
 
 ### Cleanup command
 
-Normal operation leaves no orphaned files. If the process stops between a database commit and a file delete (a crash or a disk error), files can be left behind. The cleanup command finds and fixes them:
+Normal operation leaves no orphaned files. A crash between a commit and a file delete can leave some behind, and this command finds and fixes them:
 
 ```bash
 docker compose run --rm api python -m backend.image_cleanup                    # dry run: report only
@@ -373,228 +372,840 @@ docker compose run --rm api python -m backend.image_cleanup --clear-missing    #
 
 Locally: `python -m backend.image_cleanup [--delete] [--clear-missing] [--min-age-minutes 60]`.
 
-It reports:
-- **Orphaned files:** correctly named image files that no item references.
-- **Stale temporary files:** `.upload-*.tmp` files left by an interrupted upload.
-- **Missing files:** items whose image file doesn't exist. `GET` returns `404` for them; `--clear-missing` sets their `image_uri` back to `null`.
-- **Unrecognized entries:** anything else in the directory. These are only reported, never deleted.
+It reports four kinds of problem:
+- **Orphaned files:** no item references them.
+- **Stale temporary files:** `.upload-*.tmp`, left by an interrupted upload.
+- **Missing files:** items whose file doesn't exist (`--clear-missing` sets their `image_uri` back to `null`).
+- **Unrecognized entries:** only reported, never deleted.
 
-It's a dry run unless `--delete` or `--clear-missing` is given. Files modified within `--min-age-minutes` (default 60) are skipped, so an upload in progress is never removed, and each file is re-checked against the database just before it's deleted. Symlinks are never followed.
+Safety rules:
+- Without `--delete` or `--clear-missing`, it's a dry run.
+- Files modified within `--min-age-minutes` (default 60) are skipped.
+- Each file is re-checked against the database before it's deleted.
+- Symlinks are never followed.
 
-Exit codes: `0` nothing left to fix, `1` problems found (or not all fixed), `2` error. That makes it usable from cron, for example weekly:
+Exit codes: `0` nothing to fix, `1` problems found or not all fixed, `2` error. A scheduled run is a writer: releases and backups pause it ([Stop all writers](#stop-all-writers)). A weekly cron example:
 
 ```cron
 0 4 * * 0  cd /path/to/Fitch && docker compose run --rm api python -m backend.image_cleanup --delete >> /var/log/fitch-image-cleanup.log 2>&1
 ```
 
-### Backup and restore
+## Run with Docker Compose
 
-Back up the database and the image volume **together**: the database holds the keys, the volume holds the files. Restoring only one of them leaves broken images (missing files) or orphaned files.
+`compose.yaml` defines three services:
+- **`api`:** built from the `Dockerfile` (Python 3.12, non-root uid 10001, Uvicorn with 1 worker). Published only on `127.0.0.1:8000`.
+- **`db`:** `postgres:16`, data in the `postgres_data` volume. No host port.
+- **`caddy`:** `caddy:2`, HTTPS for `api.fitch.live` on ports 80 and 443 (TCP) and 443 (UDP, HTTP/3). Certificates are kept in `caddy_data`, configuration in `caddy_config`.
+
+Images are stored in the `image_data` volume at `/data/images`. Compose sets `IMAGE_STORAGE_REQUIRE_MOUNT=true`, so the API refuses to start without that volume rather than writing images into the container filesystem.
+
+**1. Create `.env` next to `compose.yaml`.** It's gitignored and excluded from the image:
+
+```env
+POSTGRES_PASSWORD=<output of: python3 -c "import secrets; print(secrets.token_urlsafe(32))">
+JWT_SECRET_KEY=<output of: python3 -c "import secrets; print(secrets.token_urlsafe(64))">
+```
+
+On a server, `chmod 600 .env`.
+
+**2. First-time setup:**
 
 ```bash
-# Backup (also part of "Deploying an update" above)
-docker compose exec -T db pg_dump -U fitch -d fitch --format=custom > backup_YYYYMMDD_HHMM.dump
-docker run --rm -v fitch_image_data:/data:ro -v "$PWD":/backup alpine tar czf /backup/images_YYYYMMDD_HHMM.tar.gz -C /data .
-
-# Restore both from the same point in time
-docker compose stop api
-docker compose exec -T db pg_restore --clean --if-exists -U fitch -d fitch < backup_YYYYMMDD_HHMM.dump
-docker run --rm -v fitch_image_data:/data -v "$PWD":/backup alpine sh -c "find /data -mindepth 1 -delete && tar xzf /backup/images_YYYYMMDD_HHMM.tar.gz -C /data && chown -R 10001 /data"
-docker compose start api
-docker compose run --rm api python -m backend.image_cleanup     # should report nothing to fix
+docker compose build
+docker compose run --rm api alembic upgrade head   # starts db, waits until healthy, creates the schema
+docker compose up -d
+docker compose ps                                   # db and api should become "healthy"
 ```
 
-Store backups off the Droplet, for example by downloading them or enabling DigitalOcean Droplet backups.
+**Migrations never run automatically** when the container starts, so a deploy can't upgrade the database without the backup step. To run the stack locally without Caddy, as CI does: `docker compose up -d db api`.
 
-## Outfit APIs
+**Volume names** are `<project>_<volume>`. The project defaults to the directory name, lowercased: `fitch_postgres_data`, `fitch_image_data` for a `Fitch` clone. Check with `docker volume ls`.
 
-- Generate recommendations: `GET /items/outfits` (see [Outfit generation](#outfit-generation))
-- Save outfit: `POST /outfits`
-- List saved outfits: `GET /outfits`
-- Outfit details: `GET /outfits/{id}`
-- Rename outfit: `PATCH /outfits/{id}`
-- Delete outfit: `DELETE /outfits/{id}`
+> **Never run `docker compose down -v` in production.** `-v` deletes the volumes: the database, every uploaded image and the TLS certificates. `docker compose down` (without `-v`) and `docker compose up -d` keep them.
 
-### Outfit generation
-
-`GET /items/outfits` recommends up to 10 outfits from the caller's own wardrobe. It requires `Authorization: Bearer <token>` (`401` without it) and takes no parameters.
-
-**How outfits are built**
-
-- Every outfit is exactly one `TOP`, one `BOTTOM` and one `SHOES` item. `OUTERWEAR` items are valid wardrobe items but are never used in generation.
-- Only the caller's items with status `CLEAN` are used. Dirty items come back after `POST /items/{id}/clean` or `POST /items/laundry/reset`. New items are `CLEAN`, so they're used straight away.
-- Category and status are compared ignoring case and surrounding spaces, so items saved before validation existed (e.g. category `shoes`) are included.
-- Every combination is scored by the existing engine (`backend/scoring.py`): color harmony, pattern harmony, formality alignment and recency.
-  - **Recency currently has no effect.** Nothing sets `last_worn_at`, so every outfit gets the same recency points.
-  - `warmth` and `waterproof` aren't scored.
-  - An older item with no stored `formality` (`NULL`) is scored as `5`, the default for new items. The stored value isn't changed.
-
-**Response:** `200` with a JSON array, best first:
-
-```json
-[
-  {
-    "score": 60.0,
-    "item_ids": [12, 18, 25],
-    "items": [
-      {"id": 12, "name": "White Tee", "category": "TOP", "primary_color": "White",
-       "color_hex": "#FFFFFF", "pattern": "SOLID", "image_uri": "/items/12/image?v=3f2a9c1b"},
-      {"id": 18, "name": "Black Jeans", "category": "BOTTOM", "primary_color": "black",
-       "color_hex": "#000000", "pattern": "SOLID", "image_uri": null},
-      {"id": 25, "name": "Boots", "category": "SHOES", "primary_color": "mauve",
-       "color_hex": null, "pattern": "SOLID", "image_uri": null}
-    ],
-    "top": "White Tee", "bottom": "Black Jeans", "shoes": "Boots",
-    "top_id": 12, "bottom_id": 18, "shoes_id": 25
-  }
-]
-```
-
-| Field | Meaning |
-| --- | --- |
-| `score` | Raw total from the scoring engine. Higher is better. It's a **ranking value**, not a percentage or a rating out of 10, and can be negative. Compare it only with other scores. |
-| `item_ids` | The three item ids, always in `TOP`, `BOTTOM`, `SHOES` order. Send them unchanged to `POST /outfits` to save the outfit. |
-| `items` | The same three items in the same order. **Use the position, not `category`, to tell top, bottom and shoes apart:** `category`, `primary_color` and `pattern` are returned **as stored**, so items saved before validation may have values like `top` or `Shoes`. `color_hex` is the resolved `#RRGGBB`, or `null` if the color isn't recognized. `image_uri` is the same relative URL as on `GET /items` (see [Wardrobe images](#wardrobe-images)), or `null`. |
-| `top`, `bottom`, `shoes`, `top_id`, `bottom_id`, `shoes_id` | Item names and ids, kept from the earlier response format for compatibility. |
-
-- **Images:** `image_uri` values still need the user's bearer token to download. Storage keys and file paths are never returned. Everything comes from one database query, so displaying an outfit needs no extra request per item apart from downloading images.
-- **Ordering:** `score` descending, then `top_id`, `bottom_id` and `shoes_id` ascending. The same wardrobe always returns the same list in the same order.
-- **Limit:** at most 10 outfits. Fewer if there are fewer combinations.
-- **Empty result:** `200 []` when the caller has no clean `TOP`, `BOTTOM` or `SHOES` item, including an empty wardrobe. It's never an error. The client can tell which category is missing from its own `GET /items` data.
-
-**Using it from the app**
-
-- Show the outfits in the returned order.
-- "Regenerate" should move to the next outfit in the list, not request a new list. The same wardrobe gives the same list.
-- Request a new list after the wardrobe changes: items added, edited or deleted, marked clean or dirty, or a laundry reset.
-- Save the outfit on screen with `POST /outfits` and its `item_ids`.
-
-#### Colors
-
-`primary_color` is stored exactly as sent. For scoring and for `color_hex`, it's resolved like this:
-
-- **Hex:** `#RGB` or `#RRGGBB`, any case. Returned as upper-case `#RRGGBB` (`#abc` becomes `#AABBCC`). Six hex digits without `#` (`2F6FED`) are also accepted, as before.
-- **Names**, in any case, with surrounding or repeated spaces ignored and `-` or `_` treated as a space. "grey" is read as "gray" anywhere, so "Light-Grey" means light gray.
-
-| Group | Names (hex) |
-| --- | --- |
-| Neutrals | black `#000000`, white `#FFFFFF`, off white `#FAF9F6`, ivory `#FFFFF0`, cream `#FFFDD0`, beige `#F5F5DC`, tan `#D2B48C`, camel `#C19A6B`, khaki `#C3B091`, brown `#8B4513`, dark brown `#5C4033`, gray `#808080`, light gray `#D3D3D3`, dark gray `#404040`, charcoal `#36454F`, silver `#C0C0C0` |
-| Blues | navy `#000080`, blue `#0000FF`, light blue `#ADD8E6`, sky blue `#87CEEB`, royal blue `#4169E1`, denim `#1560BD`, teal `#008080`, turquoise `#40E0D0` |
-| Greens | green `#008000`, dark green `#006400`, olive `#808000`, mint `#98FF98`, lime `#32CD32` |
-| Yellows and oranges | yellow `#FFFF00`, mustard `#FFDB58`, gold `#FFD700`, orange `#FFA500`, rust `#B7410E`, coral `#FF7F50` |
-| Reds and pinks | red `#FF0000`, burgundy `#800020`, maroon `#800000`, pink `#FFC0CB`, hot pink `#FF69B4` |
-| Purples | purple `#800080`, lavender `#E6E6FA` |
-| Aliases | offwhite → off white, navy blue → navy, baby blue → light blue, wine → burgundy, fuchsia → hot pink |
-
-Anything else, such as an unlisted name like "mauve", a typo, or malformed hex like `#12345`, isn't guessed. It scores as neutral gray (the engine's existing fallback) and has `color_hex: null`. Stored values are never rewritten. The list is in `backend/colors.py`.
-
-#### Performance
-
-Every `TOP` × `BOTTOM` × `SHOES` combination is scored, so the time grows with the product of the three counts. Each item's scoring inputs are read once, color conversions are cached, and only the best 10 are kept (`heapq.nlargest` over a generator) instead of sorting every combination.
-
-Scoring time measured on a development machine (median, same synthetic wardrobes):
-
-| Clean tops × bottoms × shoes | Combinations | Before #11 | Now |
-| --- | --- | --- | --- |
-| 10 × 10 × 5 | 500 | 4 ms | 3 ms |
-| 30 × 30 × 15 | 13,500 | 125 ms | 72 ms |
-| 60 × 60 × 30 | 108,000 | 1.03 s | 0.59 s |
-| 100 × 100 × 50 | 500,000 | 5.0 s | 2.8 s |
-
-Typical wardrobes take milliseconds. Very large ones are still slow, and the API runs one worker (see the `Dockerfile`), so a multi-second generation delays other requests. If that becomes a problem, the next step is limiting the candidates per category before combining them. That would change which outfits are considered, so it needs its own decision.
-
-### Saved outfits and item deletion
-
-A saved outfit can only contain the owner's own items. Deleting a wardrobe item (`DELETE /items/{id}`) updates the saved outfits that contain it:
-
-- The item is removed from every saved outfit that contains it.
-- The other items in those outfits are kept, in their original order.
-- **A saved outfit left with no items is deleted automatically.** Afterwards it's missing from `GET /outfits`, and `GET`, `PATCH` and `DELETE /outfits/{id}` return `404`. The response to the item deletion is still `204` with an empty body and doesn't list the removed outfits, so clients should reload their outfit list.
-- Outfits that don't contain the item, other wardrobe items and other users' data are not changed.
-
-All of this happens in one database transaction together with the item deletion. If any step fails, nothing is changed, and the item's image file is only deleted after the transaction commits.
-
-On PostgreSQL, the deletion locks the item and then the affected outfits (in ascending id order) before removing any links. `DELETE /outfits/{id}` and `PATCH /outfits/{id}` lock their outfit before changing it. `PATCH` and `POST /outfits` build their response before committing, so a deletion that runs right after their commit can't turn a successful request into an error.
-
-These overlapping requests are protected, and each is covered by a PostgreSQL test in `tests/test_outfit_integrity.py`:
-
-| Overlapping requests | Result |
-| --- | --- |
-| Two item deletions that empty the same outfit | Run one after the other; the outfit is deleted, not left empty |
-| `DELETE /outfits/{id}` after an item deletion removed that outfit | Waits for it, then `404` |
-| Item deletion while `DELETE /outfits/{id}` holds the outfit | Waits for it; both succeed (`204`), no deadlock |
-| `PATCH /outfits/{id}` after an item deletion removed that outfit | Waits for it, then `404` |
-| Item deletion while `PATCH /outfits/{id}` holds the outfit | `PATCH` returns `200` with the outfit as it committed it; the deletion then removes the item and, if it's empty, the outfit |
-| `POST /outfits` commits, then an item deletion empties the new outfit | `POST` returns `201` with the outfit as it committed it; the deletion removes the new outfit |
-| Item deletion commits, then `POST /outfits` with that item | **Known limitation (#15):** `500` (foreign-key error) instead of `404`. Nothing is saved |
-
-Other combinations aren't specifically covered. Known gaps tracked in #15:
-- The `POST /outfits` case in the last table row.
-- `GET /outfits` and `GET /outfits/{id}` read with several queries, so a read that overlaps an item deletion can see a mix of before and after (for example, `item_ids` and `items` that don't match).
-
-Outfits that became empty before this behavior existed are not removed automatically. To check a database for them (read-only):
-
-```sql
-SELECT o.id, o.user_id, o.outfit_name, o.created_at
-FROM outfits o
-WHERE NOT EXISTS (SELECT 1 FROM outfit_items oi WHERE oi.outfit_id = o.id);
-```
-
-Inspecting production and any cleanup is part of #14.
+Updating an existing deployment: [Releasing an update](#releasing-an-update).
 
 ## Tests
 
-Run regression tests:
+Install the dependencies (`pip install -r requirements-dev.txt`), then run **the whole suite** from the repository root:
 
 ```bash
-python -m pytest -q tests/test_api.py
+python -m pytest -q
 ```
 
-Install the test dependencies first: `pip install -r requirements-dev.txt` (it includes `requirements.txt`).
+The tests use temporary SQLite databases and image directories, and generate a random JWT secret per run. They need no `.env` and never touch `Fitch.db` or `data/images`.
 
-Run authentication security tests (JWT configuration, startup checks, token verification, auth on every protected route):
+| File | What it covers |
+| --- | --- |
+| `tests/test_api.py` | Registration, login, passwords, ownership, saved-outfit CRUD |
+| `tests/test_auth_security.py` | JWT configuration and startup checks, token verification, authentication on every protected route |
+| `tests/test_items.py` | Item retrieval, validation, status filter, ownership, update, delete |
+| `tests/test_images.py`, `tests/test_image_cleanup.py` | Image upload, validation, storage, serving, concurrency, cleanup command |
+| `tests/test_outfit_generation.py` | Color resolution, scoring equivalence, ranking, generation API contract, legacy rows |
+| `tests/test_outfit_integrity.py` | Item deletion versus saved outfits, rollback, **PostgreSQL concurrency** |
+| `tests/test_migrations.py` | Alembic head, models versus schema, data preserved on upgrade |
+| `tests/test_smoke_script.py` | `scripts/smoke_test.py` against a local server: passes on a correct API, **fails** on a wrong status or value expectation and on a cross-user leak, always cleans up, handles special characters in passwords |
+| `tests/test_docs.py` | `docs/api.md` and this README agree with the code: routes, status codes, authentication, example payloads, environment variables |
+
+Run one file, or one test, with:
 
 ```bash
-python -m pytest -q tests/test_auth_security.py
+python -m pytest -q tests/test_outfit_generation.py
+python -m pytest -q tests/test_docs.py
+python -m pytest -q tests/test_items.py -k status
 ```
 
-The tests generate a random JWT secret for each run, so no signing key is committed. They don't need a `.env` file.
+### PostgreSQL tests
 
-Run saved-outfit integrity tests (item deletion policy, rollback, and PostgreSQL concurrency tests that run only with `TEST_POSTGRES_URL`, see below):
+Several tests also run on PostgreSQL when `TEST_POSTGRES_URL` points at an **empty, disposable** PostgreSQL 16 database:
+- migrations;
+- generation;
+- outfit integrity;
+- **the row-locking concurrency tests**, which only run on PostgreSQL. SQLite has no row locks, so SQLite runs can't verify those guarantees.
 
 ```bash
-python -m pytest -q tests/test_outfit_integrity.py
+TEST_POSTGRES_URL=postgresql+psycopg://app_user:password@127.0.0.1:5432/fitch_test python -m pytest -q
 ```
 
-Run wardrobe item tests (single-item retrieval, input validation, status filter, ownership, update and delete):
+```powershell
+$env:TEST_POSTGRES_URL = "postgresql+psycopg://app_user:password@127.0.0.1:5432/fitch_test"; python -m pytest -q
+```
+
+- **Disposable database only:** the tests **refuse to run if that database has tables** and leave it empty afterwards. Still, never point it at production or at a database with data you need: the tests create and drop the whole schema.
+- **Set it in the shell** for the test run, not in `.env`.
+- **Without it**, the PostgreSQL variants are reported as skipped (`TEST_POSTGRES_URL is not set`).
+
+### Expected skips
+
+- `test_symlinks_are_never_followed_or_deleted` is skipped on Windows, where creating symlinks needs extra privileges. It runs in CI on Linux.
+- All PostgreSQL variants are skipped without `TEST_POSTGRES_URL`.
+- In CI (Linux, PostgreSQL), **nothing is skipped**.
+
+## Continuous integration
+
+`.github/workflows/backend-validation.yml` runs on:
+- every pull request to `main`;
+- **every push to `main`**, including merges;
+- manually: `gh workflow run backend-validation.yml --ref <branch>`, or the "Run workflow" button on GitHub's Actions tab.
+
+**Concurrency:**
+- A new push to a pull request cancels that pull request's previous, superseded run.
+- Every push to `main` and every manual run gets its own concurrency group. It's never cancelled or queued behind another run, and never cancels one, so every commit on `main` gets a complete result.
+
+It has two jobs:
+
+| Job | Steps |
+| --- | --- |
+| **Test suite (SQLite + PostgreSQL 16)** | A throwaway PostgreSQL 16 service container, then: the PostgreSQL migration tests (exactly 7, none skipped); Alembic upgrade, check, downgrade and re-upgrade; the PostgreSQL outfit integrity and concurrency tests (exactly 16, none skipped); then the full suite |
+| **Docker image and Compose stack** | Builds the production image, then checks: the API refuses to start without the image volume; migrations run; `db` and `api` start (**never Caddy**); `/health`, image uploads and concurrent replacements work; images persist when containers are recreated |
+
+**Isolation:**
+- CI uses only disposable credentials, generated per run and masked.
+- Every Compose project, volume and network is unique to the run.
+- No production secrets, no TLS certificates, no connection to the Droplet, and **nothing is deployed**.
+
+Results are in the run's job summary. With the GitHub CLI: `gh run list --workflow backend-validation.yml`, then `gh run view <id>`.
+
+## DigitalOcean deployment
+
+### Production server
+
+Verified on the existing Droplet over SSH, November 2026:
+
+| Specification | Value |
+| --- | --- |
+| Operating system | Ubuntu 24.04.5 LTS (Noble Numbat) |
+| CPU | 1 vCPU |
+| Memory | about 2 GB (1.9 GiB reported) |
+| Swap | **none configured** |
+| Root filesystem | 48 GB |
+| Docker Engine | 29.10.0 |
+| Docker Compose | v5.8.0 |
+| Firewall | DigitalOcean Cloud Firewall (Ubuntu UFW inactive) |
+
+Utilization at the time of inspection (a snapshot, not a guarantee): 4 GB disk used (9%), 44 GB free, 1.4 GiB memory available.
+
+**Resource limits to keep in mind:**
+- **CPU:** one vCPU is shared by Caddy, the API (one worker) and PostgreSQL. Large outfit generations (seconds for very large wardrobes) or several concurrent users can saturate it.
+- **Memory:** with no swap, Docker image builds and memory-heavy operations can exhaust memory. Check `free -h` first, and keep builds to one at a time.
+- **Disk:** check `df -h /` before builds, backups and deployments. Backups are written to the same disk until they're moved off the Droplet.
+- **Growth:** monitor the database and the image volume (`docker system df -v`).
+- **Production performance and resource use haven't been measured yet**; that's part of #15.
+
+Don't change the Droplet, swap or firewall as part of a release. Infrastructure changes are separate decisions.
+
+### Firewall
+
+The Droplet uses a **DigitalOcean Cloud Firewall**, not UFW. **These are the recommended inbound rules.** The rules actually configured haven't been independently verified, so compare them in the DigitalOcean control panel.
+
+| Protocol | Port | Purpose | Sources |
+| --- | --- | --- | --- |
+| TCP | 22 | SSH | Trusted administrator IP addresses only |
+| TCP | 80 | HTTP: Let's Encrypt validation and the redirect to HTTPS | Public |
+| TCP | 443 | HTTPS | Public |
+| UDP | 443 | HTTP/3 (optional) | Public |
+| TCP | 8000 | FastAPI | **Never public**: bound to `127.0.0.1` and reached only through Caddy |
+| TCP | 5432 | PostgreSQL | **Never public**: not published on the host at all |
+
+### First deployment
+
+For a new Ubuntu 24.04 Droplet. **The existing production server is already set up; to update it, use [Releasing an update](#releasing-an-update).**
+
+> **Verification status:** these steps were written from the repository configuration (`compose.yaml`, `Dockerfile`, `Caddyfile`) and the verified server specifications. **They haven't been run on a new Droplet.** CI builds the image and runs the Compose stack without Caddy on every pull request.
+
+1. **Droplet:** Ubuntu 24.04 LTS, at least the size above, and SSH key authentication.
+2. **DNS:** an `A` record for `api.fitch.live` pointing to the Droplet's public IPv4 address (and `AAAA` for IPv6, if used). It must resolve before Caddy can get a certificate: check with `dig +short api.fitch.live`.
+3. **Firewall:** attach a Cloud Firewall with the [rules above](#firewall).
+4. **Docker:** install Docker Engine and the Compose plugin from Docker's official apt repository, following [docs.docker.com/engine/install/ubuntu](https://docs.docker.com/engine/install/ubuntu/). Then verify:
+   ```bash
+   docker --version && docker compose version
+   sudo docker run --rm hello-world
+   ```
+5. **Code:** clone into a directory named `Fitch`, which makes the Compose project `fitch`, and check out the approved release commit:
+   ```bash
+   git clone https://github.com/abustamante23/Fitch.git && cd Fitch && git checkout --detach <approved-commit-sha>
+   ```
+6. **Secrets:** create `.env` with `POSTGRES_PASSWORD` and `JWT_SECRET_KEY`, generated as shown in [Run with Docker Compose](#run-with-docker-compose). Then `chmod 600 .env`. Never paste these values into tickets, chat or logs.
+7. **Resource check:** `df -h /` and `free -h`.
+8. **Build, migrate and start:**
+   ```bash
+   docker compose build
+   docker compose run --rm api alembic upgrade head
+   docker compose run --rm api alembic current        # ends with "(head)"
+   docker compose up -d
+   docker compose ps                                  # db and api "healthy", caddy running
+   ```
+   The volumes `postgres_data`, `image_data`, `caddy_data` and `caddy_config` are created automatically, and persist across restarts and rebuilds.
+9. **Verify from outside the Droplet.** These are real `GET` requests that fail on HTTP errors and validate the certificate (never use `-k`):
+   ```bash
+   curl --fail --silent --show-error https://api.fitch.live/health | grep -Fxq '{"status":"ok"}' && echo "health: ok"
+   curl --fail --silent --show-error --dump-header - --output /dev/null https://api.fitch.live/health   # status line and headers
+   curl --silent --show-error --output /dev/null --write-out '%{http_code} -> %{redirect_url}
+' http://api.fitch.live/health   # a 3xx redirect to https://
+   ```
+   Then register the smoke-test accounts and run the [production smoke test](#production-smoke-test).
+10. **Exposure check:** from outside, ports 8000 and 5432 must not be reachable, e.g. `nc -zv -w3 <droplet-ip> 8000` should fail.
+
+## Releasing an update
+
+A repeatable procedure for updating the existing production deployment. **Only deploy a reviewed commit on `main` whose CI run passed.**
+
+> **Verification status:** this procedure, the [backup and restore](#backup-and-restore) procedures and the rollback steps were written from the repository configuration (`compose.yaml`, `Dockerfile`, `Caddyfile`, `alembic/env.py`) and reviewed command by command. **None of them has been run against production, or end to end on a Docker host.** What has been executed:
+> - the bash blocks pass `bash -n` and ShellCheck;
+> - the PostgreSQL dump/restore options, the archive and consistency checks were run against a local PostgreSQL 17 (no Docker);
+> - the [production smoke test](#production-smoke-test) script was run against disposable local servers, never against `https://api.fitch.live`.
+>
+> **Rehearse the release, backup and restore end to end on a disposable Docker host first** (see [Restoration rehearsal](#restoration-rehearsal)). That rehearsal is a release prerequisite tracked in #15.
+
+### How the procedures are run
+
+All production procedures run on the Droplet, in the deployment checkout (the directory holding `compose.yaml` and the production `.env`, `~/Fitch` below). Each release or backup gets its own **release directory**, readable only by you, for its state, backups and notes:
 
 ```bash
-python -m pytest -q tests/test_items.py
+cd ~/Fitch && RELEASE_DIR=~/fitch-releases/$(date -u +%Y%m%dT%H%M%SZ) && export RELEASE_DIR   && mkdir -p "$RELEASE_DIR" && chmod 700 "$RELEASE_DIR" && echo "$RELEASE_DIR"
 ```
 
-Run image upload, storage and cleanup tests:
+- **Fail-fast blocks:** multi-step blocks run as `bash -euo pipefail <<'EOF' … EOF`. They stop at the first failing command, or print `STOP: …` and exit when a check fails. **If a block stops, don't continue with the next step:** follow [What to do when something fails](#what-to-do-when-something-fails).
+- **Same shell:** keep the same shell open for the whole release, because the blocks need `RELEASE_DIR`. If you lose it, `export RELEASE_DIR=` with the same directory again.
+
+### Release steps
+
+| # | Step | API state |
+| --- | --- | --- |
+| 1 | [Verify the release commit and CI](#1-verify-the-release-commit-and-ci) | old version serving |
+| 2 | [Identify the running deployment](#identify-the-running-deployment) and [keep its image for rollback](#2-keep-the-running-image-for-rollback) | old version serving |
+| 3 | [Build the new image](#3-build-the-new-image) | old version serving |
+| 4 | [Start maintenance: stop all writers](#stop-all-writers) | **offline** |
+| 5 | [Coordinated backup](#coordinated-backup) and [verification](#verify-the-backup) | offline |
+| 6 | [Apply migrations](#6-apply-migrations) | offline |
+| 7 | [Verify the database revision and schema](#7-verify-the-database) | offline |
+| 8 | [Start the new version](#8-start-the-new-version) | new version serving |
+| 9 | [Health check and smoke test](#9-health-check-and-smoke-test) | new version serving |
+| 10 | [End maintenance](#10-end-maintenance) | new version serving |
+
+During maintenance (steps 4–8), Caddy keeps running and answers `502` for API requests.
+
+#### 1. Verify the release commit and CI
+
+On your own machine, note the full commit SHA of the approved release on `main`, and confirm its CI run passed:
 
 ```bash
-python -m pytest -q tests/test_images.py tests/test_image_cleanup.py
+gh run list --workflow backend-validation.yml --branch main --limit 10   # the release commit's run: "completed success"
 ```
 
-They use a temporary image directory per test, so nothing is written to `data/images`. Run everything with `python -m pytest -q`.
+Before continuing:
+- confirm no release-blocking issues are open (#15 at the time of writing);
+- read the release's notes for migrations and data changes;
+- on the Droplet, check resources: `df -h /` (room for a build plus a backup) and `free -h` (there's no swap).
 
-Run migration and schema verification tests:
+#### 2. Keep the running image for rollback
+
+First run [Identify the running deployment](#identify-the-running-deployment), which writes `deployment.env`. Then tag the image **the running container actually uses**, and check the tag:
 
 ```bash
-python -m pytest -q tests/test_migrations.py
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+[ "$CONFIG_MATCHES_RUNNING" = yes ] || fail "the running api's configuration doesn't match this checkout: resolve it first (see Identify the running deployment)"
+ROLLBACK_IMAGE="fitch-api-rollback:$(basename "$RELEASE_DIR")"
+docker tag "$RUNNING_IMAGE_ID" "$ROLLBACK_IMAGE"
+[ "$(docker image inspect --format '{{ .Id }}' "$ROLLBACK_IMAGE")" = "$RUNNING_IMAGE_ID" ] \
+  || fail "the rollback tag $ROLLBACK_IMAGE doesn't point at the running image"
+echo "ROLLBACK_IMAGE=$ROLLBACK_IMAGE" >> "$RELEASE_DIR/deployment.env"
+echo "rollback image: $ROLLBACK_IMAGE -> $RUNNING_IMAGE_ID"
+EOF
 ```
 
-These check three things on a fresh SQLite database:
-- `alembic upgrade head` reaches the single head revision.
-- The SQLAlchemy models match the migrated schema.
-- Upgrading from the initial revision `20261013_0001` preserves existing data.
+#### 3. Build the new image
 
-To also run them against PostgreSQL, point `TEST_POSTGRES_URL` at an **empty** database:
+Still before maintenance. The running container keeps its image while the new one builds. Set `RELEASE_COMMIT` to the full SHA from step 1:
 
 ```bash
-TEST_POSTGRES_URL=postgresql+psycopg://app_user:password@localhost:5432/fitch_test python -m pytest -q tests/test_migrations.py
+export RELEASE_COMMIT=<full-approved-commit-sha>
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+: "${RELEASE_COMMIT:?set RELEASE_COMMIT to the approved full commit SHA first}"
+git fetch origin
+git checkout --detach "$RELEASE_COMMIT"
+[ "$(git rev-parse HEAD)" = "$RELEASE_COMMIT" ] || fail "checkout is not the approved commit"
+docker compose build api
+SERVICE_IMAGE=$(docker compose config --images | grep -- '-api$') || fail "cannot determine the api image name"
+NEW_IMAGE_ID=$(docker image inspect --format '{{ .Id }}' "$SERVICE_IMAGE")
+[ "$NEW_IMAGE_ID" != "$RUNNING_IMAGE_ID" ] || fail "the build produced the running image; nothing to release"
+mkdir "$RELEASE_DIR/release-config"                  # the new release's configuration, kept apart from running-config/
+cp compose.yaml Caddyfile "$RELEASE_DIR/release-config/"
+{ echo "RELEASE_COMMIT=$RELEASE_COMMIT"; echo "SERVICE_IMAGE=$SERVICE_IMAGE"; echo "NEW_IMAGE_ID=$NEW_IMAGE_ID"; } >> "$RELEASE_DIR/deployment.env"
+echo "built $SERVICE_IMAGE -> $NEW_IMAGE_ID"
+EOF
 ```
 
-The PostgreSQL tests refuse to run if that database already contains tables, and they leave it empty afterwards. Never point `TEST_POSTGRES_URL` at a development or production database.
+**If the build fails, nothing has changed:** the old version is still serving. Put the checkout back with `git checkout --detach <CHECKOUT_COMMIT from deployment.env>`, then investigate.
+
+From here, `compose.yaml` and `Caddyfile` in the checkout belong to the **new** release. The running deployment's configuration is in `running-config/`, which is what the backup stores.
+
+#### 4. Start maintenance
+
+Follow [Stop all writers](#stop-all-writers). From here until step 8 the API stays offline. **Don't restart the old version while a migration may have changed the schema.**
+
+#### 5. Back up
+
+Run [Coordinated backup](#coordinated-backup), then [Verify the backup](#verify-the-backup). Copy it off the Droplet ([Store backups off the Droplet](#store-backups-off-the-droplet)) before continuing if the release contains migrations that change or delete data.
+
+#### 6. Apply migrations
+
+Migrations run with the **new** image, while the old API is stopped:
+
+```bash
+bash -euo pipefail <<'EOF'
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+docker compose run --rm --no-deps api alembic upgrade head 2>&1 | tee "$RELEASE_DIR/migrate.log"
+EOF
+```
+
+`alembic/env.py` runs all pending migrations in **one transaction**, so on PostgreSQL a failed upgrade normally rolls back completely. Don't rely on that: [check the revision](#7-verify-the-database) either way. A future migration may contain steps that can't run in a transaction.
+
+#### 7. Verify the database
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+CURRENT=$(docker compose run --rm --no-deps api alembic current 2>/dev/null | tail -1)
+HEADS=$(docker compose run --rm --no-deps api alembic heads 2>/dev/null | tail -1)
+echo "before: $DB_REVISION   now: $CURRENT   release head: $HEADS"
+case "$CURRENT" in *"(head)"*) ;; *) fail "the database is not at the release's head revision" ;; esac
+docker compose run --rm --no-deps api alembic check || fail "the schema doesn't match the release's models"
+EOF
+```
+
+#### 8. Start the new version
+
+```bash
+docker compose up -d --no-build --wait --wait-timeout 180 api && docker compose ps
+```
+
+`--no-build` uses the image built in step 3. `--wait` returns only once the health check passes, and fails otherwise. The `db` and `caddy` containers and all volumes are left as they are.
+
+#### 9. Health check and smoke test
+
+From your own machine, against the public URL, with certificate validation (never `-k`):
+
+```bash
+curl --fail --silent --show-error https://api.fitch.live/health | grep -Fxq '{"status":"ok"}' && echo "health: ok"
+curl --fail --silent --show-error --dump-header - --output /dev/null https://api.fitch.live/health   # status line and headers
+```
+
+Then run the [production smoke test](#production-smoke-test). **Any failure here is a failed release.**
+
+#### 10. End maintenance
+
+- Restore any paused cron entries ([Stop all writers](#stop-all-writers) saved them in `$RELEASE_DIR/crontab.before`): `crontab "$RELEASE_DIR/crontab.before"`.
+- Record the release: `echo "$(date -u +%FT%TZ) commit=$(git rev-parse HEAD) image=$(docker inspect --format '{{ .Image }}' "$(docker compose ps --quiet api)")" >> ~/fitch-releases/deployments.log`. The image doesn't carry its commit, so this log is the record of what's deployed.
+- Keep the release directory, including the backup, until the next successful release.
+
+### What to do when something fails
+
+| Failed during | State | What to do |
+| --- | --- | --- |
+| Steps 1–3 (before maintenance) | Nothing changed; the old version is serving | Put the checkout back (`git checkout --detach $CHECKOUT_COMMIT`), investigate, start again later |
+| Step 4 or 5 (stopping writers, backup) | API stopped; **database not migrated** | Fix the problem and retry the backup, or abandon the release: `git checkout --detach $CHECKOUT_COMMIT`, `docker compose start api` (restarts the old, stopped container and its old image), restore the cron entries, then run the health check and smoke test |
+| Step 6 or 7 (migrations) | API stopped; database state **uncertain** | **Keep the API offline.** Collect evidence: the error and whether the transaction rolled back (`$RELEASE_DIR/migrate.log`); `alembic current` compared with `DB_REVISION`; table sizes compared with the backup (see below). **An unchanged revision is supporting evidence, not proof** that nothing changed. **Fix forward** only if every migration was applied and step 7 passes. Otherwise run [Roll back the application](#roll-back-the-application): it starts the previous version **only if** the revision is unchanged **and** the previous image's own checks pass against the current database (schema check, image references). **If any check fails, or the evidence is unclear, keep the API offline, [restore the backup](#restore) (failed-release rollback) and then roll back the application.** Never start the old version on a schema it doesn't match |
+| Step 8 or 9 (new version unhealthy, smoke test failed) | New version may be running | Stop it: `docker compose stop api`. **No migration in this release** (revision unchanged): [roll back the application](#roll-back-the-application); its checks decide whether the previous version may start. **The release migrated:** read that migration's notes. Unless they explicitly say the old version works with the new schema, [restore the backup](#restore) first, then roll back the application |
+| Out of memory or disk at any point | Depends on the step | Stop, free resources, then use the row for that step |
+
+A matching Alembic revision only says which migrations ran, not that every data change was reversible. If any step reports something unexpected, stay offline and restore the backup.
+
+**Table sizes after a failed migration**, compared with the backup taken in step 5 (nothing may have written since: the API is still stopped):
+
+```bash
+bash -euo pipefail <<'EOF'
+cd ~/Fitch
+NOW=$(docker compose exec -T db psql -U fitch -d fitch -Atc "SELECT 'count_users=' || count(*) FROM users
+  UNION ALL SELECT 'count_clothing_items=' || count(*) FROM clothing_items
+  UNION ALL SELECT 'count_outfits=' || count(*) FROM outfits UNION ALL SELECT 'count_outfit_items=' || count(*) FROM outfit_items")
+if [ "$NOW" = "$(grep '^count_' "$RELEASE_DIR/backup/MANIFEST")" ]; then echo "table sizes unchanged"; else echo "STOP: table sizes differ from the backup: restore it" >&2; exit 1; fi
+EOF
+```
+
+Unchanged sizes are, again, only evidence. The rollback's schema check and image-reference check must also pass.
+
+### Roll back the application
+
+Switches the API back to the image recorded in step 2, using the configuration it ran with. **If a [restore](#restore) is needed, it must have completed and passed its checks first.** The block verifies everything **with the rollback image itself** and starts the API only if every check passes. If it stops, the API stays offline.
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+[ -n "${ROLLBACK_IMAGE:-}" ] || fail "no rollback image recorded"
+[ "$(docker image inspect --format '{{ .Id }}' "$ROLLBACK_IMAGE")" = "$RUNNING_IMAGE_ID" ] || fail "rollback image missing or changed"
+docker compose stop api
+# 1. The configuration the previous version ran with
+git checkout --detach "$CHECKOUT_COMMIT"
+[ "$(docker compose config --hash api | awk '{ print $2 }')" = "$RUNNING_CONFIG_HASH" ] \
+  || fail "this checkout's compose configuration isn't the one the previous version ran with: compare with $RELEASE_DIR/running-config/"
+# 2. The previous image, under the name Compose uses for the api service
+SERVICE_IMAGE=$(docker compose config --images | grep -- '-api$') || fail "cannot determine the api image name"
+docker tag "$ROLLBACK_IMAGE" "$SERVICE_IMAGE"
+[ "$(docker image inspect --format '{{ .Id }}' "$SERVICE_IMAGE")" = "$RUNNING_IMAGE_ID" ] || fail "retag failed"
+# 3. The database must be at the revision the previous version ran with...
+CURRENT=$(docker compose exec -T db psql -U fitch -d fitch -Atc 'SELECT version_num FROM alembic_version')
+[ "$CURRENT" = "$DB_REVISION" ] || fail "database is at $CURRENT, the previous version expects $DB_REVISION: restore first"
+# 4. ...and pass the previous image's own checks (these run the rollback image, which is now tagged)
+docker compose run --rm --no-deps api alembic current | grep '(head)' > /dev/null || fail "the database isn't at the previous version's head revision"
+docker compose run --rm --no-deps api alembic check || fail "the schema doesn't match the previous version's models: restore the backup"
+docker compose run --rm --no-deps api python -m backend.image_cleanup || fail "image references and files don't match: investigate or restore"
+# 5. Only now start it
+docker compose up -d --no-build --wait --wait-timeout 180 api
+EOF
+```
+
+Then run the [health check and smoke test](#9-health-check-and-smoke-test), and restore the cron entries.
+
+### Production smoke test
+
+`scripts/smoke_test.py` checks a deployed API end to end. It uses only the Python standard library.
+- **Pass/fail:** every check asserts the exact HTTP status and the returned data, and the script exits non-zero on the first mismatch.
+- **What it covers:** health; authentication with and without a token; the identity of both accounts; item creation, update and read-back; the clean-item list; image upload, plus download by the owner (`200`), without a token (`401`) and by the other user (`404`); generation returning exactly the created outfit; saving and reading the outfit; cross-user `404`s; and deletion integrity (the outfit keeps its remaining items, the image is removed, and the outfit is removed with its last item).
+- **Data:** it creates and deletes only its own data. Item and outfit names start with `smoke-test`. Cleanup runs even after a failure: each deletion is attempted separately, and a failed one (including a dropped connection) is reported after the original failure, without stopping the rest. Any cleanup problem means no `PASS`.
+- **Exit codes:** `0` passed, `1` a check failed, `2` configuration or connection error.
+- **TLS:** certificates are always verified.
+
+**One-time setup: two dedicated smoke-test accounts.** Never use real users' accounts. Use two addresses you control, and store the passwords in a password manager.
+
+```bash
+python3 scripts/smoke_test.py --register     # prompts for both emails and passwords; passwords aren't echoed
+```
+
+`--register` against production creates those two accounts there. That's a one-time, deliberate action.
+
+**After each deployment**, from your machine in a checkout of the repository:
+
+```bash
+python3 scripts/smoke_test.py                 # prompts, or reads FITCH_SMOKE_EMAIL(_2) / FITCH_SMOKE_PASSWORD(_2)
+```
+
+To avoid retyping, set the variables for one shell session only. `read -rs` doesn't echo and doesn't enter your shell history:
+
+```bash
+read -r FITCH_SMOKE_EMAIL; read -rs FITCH_SMOKE_PASSWORD; read -r FITCH_SMOKE_EMAIL_2; read -rs FITCH_SMOKE_PASSWORD_2
+export FITCH_SMOKE_EMAIL FITCH_SMOKE_PASSWORD FITCH_SMOKE_EMAIL_2 FITCH_SMOKE_PASSWORD_2
+```
+
+Other ways to run it:
+- **Disposable server:** use `--base-url`, e.g. `--base-url http://127.0.0.1:8000`. That's how it's tested.
+- **Automated tests:** `tests/test_smoke_script.py` runs it against a local server, including deliberately wrong expectations, which must make it fail.
+
+**Image persistence:** this check isn't covered by the script. After `docker compose restart api`, download an image that existed before the restart.
+
+## Backup and restore
+
+The database holds the image keys and the `image_data` volume holds the files, so **a backup is only consistent if nothing writes to either while both are taken.** Back them up together, as one set, with all writers stopped, and restore them as one set. Matching checksums only show that files weren't corrupted or altered after the backup. They **don't** show that the database and images match: [Verify the backup](#verify-the-backup) checks that separately.
+
+> **Verification status:** these procedures haven't been run against production or end to end on a Docker host. See [Releasing an update](#releasing-an-update) for what was executed, and [Restoration rehearsal](#restoration-rehearsal) for the required rehearsal.
+
+Every backup contains personal data (emails, password hashes, photos) and the production secrets (`.env`). Keep it access-restricted and encrypted at rest.
+
+### Identify the running deployment
+
+Never assume names: read them from the running containers. This writes `$RELEASE_DIR/deployment.env`, which the other procedures use, and stops if anything doesn't match.
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+API=$(docker compose ps --all --quiet api)
+[ -n "$API" ] || fail "no api container for this Compose project: are you in the deployment directory?"
+[ "$(printf '%s\n' "$API" | wc -l)" -eq 1 ] || fail "more than one api container"
+DB=$(docker compose ps --quiet db)
+[ -n "$DB" ] || fail "the db container isn't running"
+PROJECT=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$API")
+COMPOSE_NAME=$(docker compose config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])')
+[ "$PROJECT" = "$COMPOSE_NAME" ] || fail "running project '$PROJECT' differs from this directory's project '$COMPOSE_NAME'"
+RUNNING_IMAGE_ID=$(docker inspect --format '{{ .Image }}' "$API")
+RUNNING_IMAGE_REF=$(docker inspect --format '{{ .Config.Image }}' "$API")
+IMAGE_VOLUME=$(docker inspect --format '{{ range .Mounts }}{{ if eq .Destination "/data/images" }}{{ .Name }}{{ end }}{{ end }}' "$API")
+DB_VOLUME=$(docker inspect --format '{{ range .Mounts }}{{ if eq .Destination "/var/lib/postgresql/data" }}{{ .Name }}{{ end }}{{ end }}' "$DB")
+[ -n "$IMAGE_VOLUME" ] || fail "no volume is mounted at /data/images in the api container"
+[ -n "$DB_VOLUME" ] || fail "no volume is mounted at /var/lib/postgresql/data in the db container"
+for VOLUME in "$IMAGE_VOLUME" "$DB_VOLUME"; do
+  OWNER=$(docker volume inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$VOLUME") \
+    || fail "volume $VOLUME doesn't exist"
+  [ "$OWNER" = "$PROJECT" ] || fail "volume $VOLUME belongs to project '$OWNER', not '$PROJECT'"
+done
+DB_REVISION=$(docker compose exec -T db psql -U fitch -d fitch -Atc 'SELECT version_num FROM alembic_version')
+[ -n "$DB_REVISION" ] || fail "cannot read the database revision"
+# The running configuration, captured before anything is checked out (compose.yaml and the
+# bind-mounted Caddyfile), and whether this checkout's compose configuration is the one the
+# running api container was created from (Compose's config hash).
+git diff --quiet HEAD -- compose.yaml Caddyfile || fail "compose.yaml or Caddyfile has uncommitted local changes: record and resolve them first"
+mkdir -p "$RELEASE_DIR/running-config"
+cp compose.yaml Caddyfile "$RELEASE_DIR/running-config/"
+RUNNING_CONFIG_HASH=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.config-hash" }}' "$API")
+CHECKOUT_CONFIG_HASH=$(docker compose config --hash api | awk '{ print $2 }')
+if [ -n "$RUNNING_CONFIG_HASH" ] && [ "$RUNNING_CONFIG_HASH" = "$CHECKOUT_CONFIG_HASH" ]; then CONFIG_MATCHES_RUNNING=yes; else CONFIG_MATCHES_RUNNING=no; fi
+cat > "$RELEASE_DIR/deployment.env" <<STATE
+PROJECT=$PROJECT
+RUNNING_IMAGE_ID=$RUNNING_IMAGE_ID
+RUNNING_IMAGE_REF=$RUNNING_IMAGE_REF
+IMAGE_CREATED=$(docker image inspect --format '{{ .Created }}' "$RUNNING_IMAGE_ID")
+IMAGE_VOLUME=$IMAGE_VOLUME
+DB_VOLUME=$DB_VOLUME
+DB_REVISION=$DB_REVISION
+CHECKOUT_COMMIT=$(git rev-parse HEAD)
+RUNNING_CONFIG_HASH=$RUNNING_CONFIG_HASH
+CONFIG_MATCHES_RUNNING=$CONFIG_MATCHES_RUNNING
+STATE
+chmod 600 "$RELEASE_DIR/deployment.env"
+cat "$RELEASE_DIR/deployment.env"
+[ "$CONFIG_MATCHES_RUNNING" = yes ] || echo "WARNING: this checkout's compose configuration is not the one the running api was created from (see below)" >&2
+EOF
+```
+
+- **Checkout vs running deployment:** `CHECKOUT_COMMIT` is what the deployment directory has checked out, which isn't necessarily what's running. The running image's ID is the reliable identity. The commit that image was built from is recorded in `~/fitch-releases/deployments.log` (step 10 of a release); if the log has no entry yet, compare `IMAGE_CREATED` with the release history.
+- **Running configuration:** `running-config/` keeps the `compose.yaml` and `Caddyfile` captured **before anything is checked out**. They belong with the running image and the backup. `CONFIG_MATCHES_RUNNING=yes` means this checkout's compose configuration is exactly the one the running `api` container was created from: Compose's config hash covers the service definition and the `.env` values it uses. **If it's `no`, the configuration behind the running deployment is uncertain.** Find and restore the configuration it was created from before relying on it for rollback, and don't release until it's resolved: [step 2](#2-keep-the-running-image-for-rollback) stops on it. The `Caddyfile` is bind-mounted, so Caddy uses the copy on disk as it was when Caddy last started.
+
+### Stop all writers
+
+The API is the only process that writes to the database and the image files, apart from the [image cleanup command](#cleanup-command) if it's scheduled.
+
+```bash
+crontab -l > "$RELEASE_DIR/crontab.before" 2>/dev/null || : > "$RELEASE_DIR/crontab.before"
+grep -v 'backend.image_cleanup' "$RELEASE_DIR/crontab.before" | crontab -     # pause scheduled cleanup
+docker compose stop api
+```
+
+Then check that nothing can write any more:
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+RUNNING=$(docker ps --quiet --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=api")
+[ -z "$RUNNING" ] || fail "api containers (including one-off 'docker compose run' containers) are still running"
+if pgrep -f backend.image_cleanup > /dev/null; then fail "an image cleanup process is running"; fi
+SESSIONS=$(docker compose exec -T db psql -U fitch -d fitch -Atc \
+  "SELECT count(*) FROM pg_stat_activity WHERE datname = 'fitch' AND pid <> pg_backend_pid()")
+[ "$SESSIONS" = 0 ] || fail "$SESSIONS other database sessions are still open"
+echo "all writers stopped"
+EOF
+```
+
+PostgreSQL itself keeps running: the backup needs it. **Writers stay stopped until the backup has been created and verified.**
+
+**When to resume:**
+- **Standalone backup:** after [verification](#verify-the-backup) passes, run `docker compose start api`, then `crontab "$RELEASE_DIR/crontab.before"`, then the health check.
+- **Release:** resume only at [step 8](#8-start-the-new-version) of the release.
+
+### Coordinated backup
+
+The one backup procedure, used both on its own and in step 5 of a release. Requirements:
+- `deployment.env` exists ([Identify the running deployment](#identify-the-running-deployment));
+- **[all writers are stopped](#stop-all-writers).**
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+[ -z "$(docker ps --quiet --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=api")" ] \
+  || fail "the API is running: stop all writers first"
+umask 077
+B="$RELEASE_DIR/backup"
+mkdir "$B"                                           # fails rather than overwrite an existing backup
+STARTED=$(date -u +%FT%TZ)
+docker compose exec -T db pg_dump -U fitch -d fitch --format=custom > "$B/db.dump"
+[ -s "$B/db.dump" ] || fail "the database dump is empty"
+docker run --rm -v "$IMAGE_VOLUME:/data:ro" -v "$B:/backup" --entrypoint sh postgres:16 -euc \
+  "tar --numeric-owner -czpf /backup/images.tar.gz -C /data . && chown $(id -u):$(id -g) /backup/images.tar.gz && chmod 600 /backup/images.tar.gz"
+cp .env "$B/env"                                     # the production secrets needed to recover the deployment
+[ -f "$RELEASE_DIR/running-config/compose.yaml" ] || fail "no running-config/: run Identify the running deployment first"
+cp "$RELEASE_DIR/running-config/compose.yaml" "$RELEASE_DIR/running-config/Caddyfile" "$B/"   # the running deployment's configuration, not the checkout's
+COUNTS=$(docker compose exec -T db psql -U fitch -d fitch -Atc "SELECT 'count_users=' || count(*) FROM users
+  UNION ALL SELECT 'count_clothing_items=' || count(*) FROM clothing_items
+  UNION ALL SELECT 'count_outfits=' || count(*) FROM outfits UNION ALL SELECT 'count_outfit_items=' || count(*) FROM outfit_items")
+cat > "$B/MANIFEST" <<MANIFEST
+started_utc=$STARTED
+finished_utc=$(date -u +%FT%TZ)
+project=$PROJECT
+image_volume=$IMAGE_VOLUME
+db_volume=$DB_VOLUME
+running_image_id=$RUNNING_IMAGE_ID
+db_revision=$DB_REVISION
+checkout_commit_at_identification=$CHECKOUT_COMMIT
+running_config_hash=$RUNNING_CONFIG_HASH
+config_matches_running=$CONFIG_MATCHES_RUNNING
+$COUNTS
+MANIFEST
+(cd "$B" && sha256sum db.dump images.tar.gz env compose.yaml Caddyfile MANIFEST > SHA256SUMS)
+chmod 600 "$B"/*
+ls -l "$B"
+EOF
+```
+
+- The `postgres:16` image is already on the Droplet. It's used here for GNU `tar`, which keeps numeric owners and permissions: image files are owned by uid `10001` with mode `0640`, and the directory has mode `0750`.
+- `compose.yaml` and `Caddyfile` in the set are the **running** deployment's, copied from `running-config/`. During a release, the checkout already holds the new release's files.
+- The `count_*` lines record table sizes at backup time, as evidence for [failed-migration checks](#what-to-do-when-something-fails).
+- `env` is the production `.env`. It's the most sensitive file in the set. Alternatively, keep `POSTGRES_PASSWORD` and `JWT_SECRET_KEY` in a password manager and delete `env` from off-Droplet copies, **but then restoring requires those values.**
+
+### Verify the backup
+
+Checks the files are intact and readable, and that the database and image archive are consistent: **every image the database references is in the archive.** Run it while writers are still stopped, so the live database still equals the dump.
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+B="$RELEASE_DIR/backup"
+(cd "$B" && sha256sum --check --strict SHA256SUMS)
+docker compose exec -T db pg_restore --list < "$B/db.dump" > "$B/db.toc" || fail "the database dump isn't readable"
+docker run --rm -v "$B:/backup:ro" --entrypoint tar postgres:16 -tzf /backup/images.tar.gz \
+  | sed -e 's#^\./##' -e '/^$/d' | sort > "$B/images.list" || fail "the image archive isn't readable"
+docker compose exec -T db psql -U fitch -d fitch -Atc \
+  "SELECT image_key FROM clothing_items WHERE image_key IS NOT NULL ORDER BY 1" > "$B/referenced-keys"
+MISSING=$(grep -vxF -f "$B/images.list" "$B/referenced-keys" || true)
+[ -z "$MISSING" ] || fail "$(printf '%s\n' "$MISSING" | wc -l) referenced image(s) are missing from the archive"
+echo "backup verified: $(wc -l < "$B/referenced-keys") referenced images, $(wc -l < "$B/images.list") archive entries"
+EOF
+```
+
+Archive entries that nothing references (orphans) are harmless; the [cleanup command](#cleanup-command) reports them.
+
+### Store backups off the Droplet
+
+A backup on the Droplet's own disk doesn't survive losing the Droplet. From your own machine:
+
+```bash
+scp -r <user>@<droplet>:fitch-releases/<RELEASE>/backup ./fitch-backup-<RELEASE>
+(cd ./fitch-backup-<RELEASE> && sha256sum --check --strict SHA256SUMS)
+```
+
+- Keep the copy on encrypted, access-restricted storage. It contains the production `.env` unless you removed it.
+- Delete old backups according to a retention plan.
+- DigitalOcean Droplet backups are an additional safeguard, not a replacement, because they aren't coordinated with the API.
+
+### Restore
+
+Restores the database and the images **from one backup set** into the running deployment. It's used in two situations, which differ only at the end:
+- **Standalone restore:** steps 1–7. The application version checked in step 6 and started in step 7 is the one recorded as running (`RUNNING_IMAGE_ID`).
+- **Failed-release rollback:** steps 1–5 only, then [Roll back the application](#roll-back-the-application). **Don't run steps 6–7.** The rollback checks the restored data **with the rollback image** and only then starts it.
+  - Run steps 1–5 in a **new** release directory, which holds this restore's recovery backup. Set `RESTORE_FROM` to the failed release's backup (`<failed release directory>/backup`).
+  - After step 5, switch back with `export RELEASE_DIR=<failed release directory>`, so the rollback uses that release's recorded rollback image, revision and configuration.
+  - The database may still hold the release's migrated schema until step 3 has succeeded, so nothing may start before that.
+
+**No step starts the API automatically**, and a partial restore must never be followed by starting it. Destructive, so:
+- **Rehearse it first:** [Restoration rehearsal](#restoration-rehearsal) is required before relying on this in production.
+- **Keep the API and all writers stopped** from start to finish. **If any step fails, stop and don't start the API.**
+
+**1. Prepare.** Start a new release directory ([How the procedures are run](#how-the-procedures-are-run)), [identify the deployment](#identify-the-running-deployment) (it works with the API stopped) and [stop all writers](#stop-all-writers). Then set `RESTORE_FROM` to the backup set's directory on the Droplet, copying it back first if needed, and check it:
+
+```bash
+export RESTORE_FROM=~/fitch-releases/<RELEASE>/backup      # the backup set to restore
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+(cd "$RESTORE_FROM" && sha256sum --check --strict SHA256SUMS)          # db.dump and images.tar.gz from the same set
+grep -qx "project=$PROJECT" "$RESTORE_FROM/MANIFEST" || fail "the backup is from another Compose project"
+grep -qx "image_volume=$IMAGE_VOLUME" "$RESTORE_FROM/MANIFEST" || fail "the backup's image volume differs"
+grep -qx "db_volume=$DB_VOLUME" "$RESTORE_FROM/MANIFEST" || fail "the backup's database volume differs from this deployment's"
+cat "$RESTORE_FROM/MANIFEST"
+EOF
+```
+
+**2. Keep the current state as a recovery point.** Run [Coordinated backup](#coordinated-backup) and [Verify the backup](#verify-the-backup) into the new release directory, so the restore itself can be undone. If the current database can't be dumped, note that, and continue only if you accept there's no way back.
+
+**3. Restore the database**, all or nothing:
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+docker compose exec -T db pg_restore --clean --if-exists --single-transaction --exit-on-error \
+  -U fitch -d fitch < "$RESTORE_FROM/db.dump"
+RESTORED=$(docker compose exec -T db psql -U fitch -d fitch -Atc 'SELECT version_num FROM alembic_version')
+EXPECTED=$(sed -n 's/^db_revision=//p' "$RESTORE_FROM/MANIFEST")
+[ -n "$EXPECTED" ] && [ "$RESTORED" = "$EXPECTED" ] || fail "restored revision '$RESTORED' doesn't match the backup's '$EXPECTED'"
+echo "database restored at revision $RESTORED"
+EOF
+```
+
+`--single-transaction` with `--exit-on-error` either restores everything or nothing: on any error the database stays as it was.
+
+**4. Stage and check the images**, without touching the live volume:
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+STAGE="${PROJECT}_image_restore_$(basename "$RELEASE_DIR")"
+docker volume create "$STAGE" > /dev/null
+echo "STAGE=$STAGE" >> "$RELEASE_DIR/deployment.env"
+docker run --rm -v "$STAGE:/stage" -v "$RESTORE_FROM:/backup:ro" --entrypoint tar postgres:16 \
+  --numeric-owner -xzpf /backup/images.tar.gz -C /stage
+docker run --rm -v "$STAGE:/stage:ro" --entrypoint sh postgres:16 -c 'cd /stage && ls -A' | sort > "$RELEASE_DIR/staged.list"
+docker compose exec -T db psql -U fitch -d fitch -Atc \
+  "SELECT image_key FROM clothing_items WHERE image_key IS NOT NULL ORDER BY 1" > "$RELEASE_DIR/restored-keys"
+MISSING=$(grep -vxF -f "$RELEASE_DIR/staged.list" "$RELEASE_DIR/restored-keys" || true)
+[ -z "$MISSING" ] || fail "staged images don't cover the restored database"
+echo "staged: $(wc -l < "$RELEASE_DIR/staged.list") files for $(wc -l < "$RELEASE_DIR/restored-keys") referenced images"
+EOF
+```
+
+**5. Replace the live images** with the checked staging copy, then confirm both are identical:
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+docker run --rm -v "$STAGE:/stage:ro" -v "$IMAGE_VOLUME:/data" --entrypoint sh postgres:16 -euc \
+  'find /data -mindepth 1 -delete && cp -a /stage/. /data/ && chown 10001 /data && chmod 750 /data'
+SUMS='cd "$0" && find . -type f -exec sha256sum {} + | sort'
+LIVE=$(docker run --rm -v "$IMAGE_VOLUME:/data:ro" --entrypoint sh postgres:16 -c "$SUMS" /data)
+STAGED=$(docker run --rm -v "$STAGE:/stage:ro" --entrypoint sh postgres:16 -c "$SUMS" /stage)
+[ "$LIVE" = "$STAGED" ] || fail "the live image volume doesn't match the staged copy"
+docker volume rm "$STAGE" > /dev/null
+echo "images restored: $(printf '%s\n' "$LIVE" | grep -c . || true) files"
+EOF
+```
+
+File ownership and modes come from the archive (`--numeric-owner`, `-p`, `cp -a`): files are uid `10001`, mode `0640`; the directory is uid `10001`, mode `0750`.
+
+**6. Standalone restore only: check compatibility with the intended version.** The intended version is the image recorded as running in this restore's `deployment.env`, explicitly tagged for the `api` service, not whichever image happens to carry that name. (Failed-release rollback: skip to [Roll back the application](#roll-back-the-application).)
+
+```bash
+bash -euo pipefail <<'EOF'
+fail() { echo "STOP: $*" >&2; exit 1; }
+cd ~/Fitch
+source "$RELEASE_DIR/deployment.env"
+[ "$CONFIG_MATCHES_RUNNING" = yes ] || fail "this checkout's configuration isn't the one the recorded version ran with"
+SERVICE_IMAGE=$(docker compose config --images | grep -- '-api$') || fail "cannot determine the api image name"
+docker tag "$RUNNING_IMAGE_ID" "$SERVICE_IMAGE"
+[ "$(docker image inspect --format '{{ .Id }}' "$SERVICE_IMAGE")" = "$RUNNING_IMAGE_ID" ] || fail "retag failed"
+docker compose run --rm --no-deps api alembic current | grep '(head)' > /dev/null || fail "the restored database isn't at this version's head revision"
+docker compose run --rm --no-deps api alembic check || fail "the restored schema doesn't match this version's models"
+docker compose run --rm --no-deps api python -m backend.image_cleanup || fail "image references and files don't match"
+echo "restored data is compatible with $RUNNING_IMAGE_ID"
+EOF
+```
+
+If it stops because the backup is from a different version, keep the API offline. Then either restore a backup that matches this version, or switch to the version that matches the backup ([Roll back the application](#roll-back-the-application), when you have its `deployment.env`).
+
+**7. Standalone restore only, and only if step 6 passed:** `docker compose up -d --no-build --wait --wait-timeout 180 api`, then the [health check and smoke test](#9-health-check-and-smoke-test), then restore the cron entries.
+
+**If only part of a restore succeeds:**
+
+| Situation | Meaning | What to do |
+| --- | --- | --- |
+| Step 3 failed | Database as it was before the restore attempt (transaction rolled back); images untouched | **Keep the API offline:** that earlier state may be exactly what made the restore necessary, such as a migrated schema after a failed release. Investigate and retry step 3. Never start the API to get out of this |
+| Step 3 succeeded, step 4 or 5 failed | **Database restored, images not (or partly)** | Keep the API offline. Retry steps 4–5 from the same backup set. If the archive itself is unusable, restore the step 2 recovery backup instead (database and images), which returns everything to the state before the restore |
+| Step 5 verification failed | Live images don't match the staged copy | Keep offline. Re-run step 5; if it keeps failing, check disk space (`df -h /`) and restore from the recovery backup |
+| Step 6 checks failed | Data restored, but this version doesn't match it | Keep offline. Use the application version that matches the backup ([roll back](#roll-back-the-application)) or migrate forward, then re-check |
+| Any step failed | Partial restore | **The API is never started.** Start it only after steps 3–5 **and** the compatibility checks (step 6, or the checks in Roll back the application) have all passed |
+
+### Restoration rehearsal
+
+**Required before relying on the release, backup or restore procedures in production.** These procedures haven't been executed end to end yet. Rehearse on a **disposable Docker host**, never on the production Droplet's project:
+
+1. Clone the release commit into a directory such as `fitch-rehearsal`, which makes a different Compose project. Create a throwaway `.env`.
+2. Run `docker compose build`, then `docker compose run --rm api alembic upgrade head`, then `docker compose up -d --wait db api`. **Never start Caddy.**
+3. Create data with the [walkthrough](docs/api.md#end-to-end-walkthrough), and register smoke accounts with `scripts/smoke_test.py --register --base-url http://127.0.0.1:8000`. Include at least one uploaded image.
+4. Run [Identify](#identify-the-running-deployment), [Stop all writers](#stop-all-writers), [Coordinated backup](#coordinated-backup) and [Verify](#verify-the-backup), using `cd` into the rehearsal directory instead of `~/Fitch`.
+5. Change the data (delete an item with an image, add another), then [Restore](#restore) steps 1–7 from the backup.
+6. Confirm the data and images match the backup, `image_cleanup` reports nothing to fix, and the smoke test passes. Also practice a failure, for example a corrupted copy of `db.dump`: step 3 must fail and leave the database unchanged.
+7. Rehearse a release with a rollback ([Roll back the application](#roll-back-the-application)).
+
+Record the date, commit and any corrections to this README. Until this is done, treat these procedures as untested.
+
+## Troubleshooting
+
+| Symptom | Likely cause and fix |
+| --- | --- |
+| API exits at startup with `JWTConfigError` | `JWT_SECRET_KEY` is missing, too short, a placeholder or repetitive. Generate one as shown in the [Quickstart](#quickstart) |
+| API exits with `ImageConfigError` | Invalid `MAX_IMAGE_UPLOAD_BYTES` or `IMAGE_STORAGE_REQUIRE_MOUNT`, an unwritable `IMAGE_STORAGE_DIR`, or (in Compose) the `image_data` volume isn't mounted |
+| `no such table` / `relation ... does not exist` | Migrations haven't been run: `python -m alembic upgrade head` (Compose: `docker compose run --rm api alembic upgrade head`) |
+| Migrations applied to the wrong database | `DATABASE_URL` wasn't set, so the SQLite default was used. Check `python -m alembic current` first |
+| `sqlite3.OperationalError: unable to open database file` | The command isn't running from the repository root, or the SQLite path doesn't exist. On Windows, use a Windows-style path in `DATABASE_URL` |
+| Compose: `Set POSTGRES_PASSWORD` / `Set JWT_SECRET_KEY` | The server-side `.env` is missing or incomplete |
+| `api` shown as `unhealthy` | `GET /health` isn't answering. Check `docker compose logs api` |
+| `401` on every request | Missing `Bearer ` prefix, expired token (log in again), or the server's `JWT_SECRET_KEY` changed |
+| Images download with `401` | The image request didn't include the `Authorization` header |
+| Caddy can't get a certificate | DNS for `api.fitch.live` doesn't point to the Droplet yet, or ports 80/443 are blocked by the Cloud Firewall. See `docker compose logs caddy` |
+| Builds fail or the server becomes unresponsive | Out of memory (no swap) or disk. Check `free -h`, `df -h /`, `docker system df` |
+| `curl` behaves strangely in PowerShell | Use `curl.exe`, or Git Bash |
+| PostgreSQL tests are skipped | `TEST_POSTGRES_URL` isn't set (expected without it) |
+| Every PostgreSQL connection is very slow (seconds or minutes), mostly on Windows | The URL uses `localhost`, which can resolve to IPv6 `::1` first while PostgreSQL (or the Docker port mapping `127.0.0.1:5432`) listens only on IPv4. Use `127.0.0.1` in `DATABASE_URL` and `TEST_POSTGRES_URL`, as in the examples |
+
+## Known limitations
+
+Tracked limitations, with the issue that owns each one.
+
+**Release blockers in Issue 12 (#15):**
+1. **`POST /outfits` racing an item deletion** can return `500` (foreign-key error) when the deletion commits first. [Tracking comment](https://github.com/abustamante23/Fitch/issues/15#issuecomment-7184391675).
+2. **Saved-outfit reads during an item deletion** can show a mix of before and after (e.g. `item_ids` and `items` that don't match). [Tracking comment](https://github.com/abustamante23/Fitch/issues/15#issuecomment-7184934610).
+3. **Legacy `NULL` columns:**
+   - `pattern`, `formality`, `warmth`, `waterproof`, `status` and `created_at` allow `NULL` in the database but not in the item response schema, so such rows make `GET /items`, `GET /items/{item_id}` and `GET /outfits/{outfit_id}` return `500`.
+   - The fix should keep the Android response contract where practical. It shouldn't simply make every field optional, invent historical timestamps, or classify unknown laundry statuses without review.
+   - The read-only production check for such rows is part of #15. [Tracking comment](https://github.com/abustamante23/Fitch/issues/15#issuecomment-7205007365).
+
+**Other limitations:**
+- **Generation time:** grows with clean tops × bottoms × shoes. Very large wardrobes take seconds, and production runs one API worker on one vCPU with about 2 GB of RAM.
+- **Recency:** has no effect, because `last_worn_at` is never set.
+- **Scoring inputs:** OUTERWEAR is excluded from generation, and `warmth` and `waterproof` aren't scored.
+- **Colors:** the name list is fixed; unknown colors score as neutral gray.
+- **Warnings:** the test suite still produces deprecation warnings unrelated to scoring. Most come from `datetime.utcnow` used as column defaults in `backend/models.py`.
+- **Android work:**
+  - production base URL: FE-01 (#19);
+  - backend outfit integration: FE-04 (#22);
+  - refreshing outfits after item deletion: FE-10 (#28).
+- **Repository hygiene:** Gradle build output and machine-specific files (`.gradle/`, `build/`, `local.properties`) are tracked in git. Tracked in [#38](https://github.com/abustamante23/Fitch/issues/38).

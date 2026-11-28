@@ -65,13 +65,19 @@ jobs:
       # Pull requests: N is the PR base commit and N+1 the PR's test merge commit.
       BASELINE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.baseline_ref }}
       RELEASE_REF: ${{ github.event_name == 'pull_request' && github.sha || inputs.release_ref }}
-      RESULTS: ${{ runner.temp }}/rehearsal-results
-      HARNESS: ${{ runner.temp }}/rehearsal-harness
-      WORK: ${{ runner.temp }}/rehearsal-work
-      # What the rehearsal created (cleanup removes only that) and its private list of generated secrets.
-      OWNERSHIP: ${{ runner.temp }}/rehearsal-ownership.json
-      SECRETS_FILE: ${{ runner.temp }}/rehearsal-secrets.json
     steps:
+      - name: Run paths
+        # The runner context isn't available in job-level env, so the paths are set here.
+        run: |
+          {
+            echo "RESULTS=$RUNNER_TEMP/rehearsal-results"
+            echo "HARNESS=$RUNNER_TEMP/rehearsal-harness"
+            echo "WORK=$RUNNER_TEMP/rehearsal-work"
+            # What the rehearsal created (cleanup removes only that) and its private list of generated secrets.
+            echo "OWNERSHIP=$RUNNER_TEMP/rehearsal-ownership.json"
+            echo "SECRETS_FILE=$RUNNER_TEMP/rehearsal-secrets.json"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v5
         with:
           # N+1 is checked out: the harness is copied from it.

@@ -184,7 +184,8 @@ The backend reads its configuration from environment variables, or from a `.env`
 | `TEST_POSTGRES_URL` | Enables the PostgreSQL tests | No | unset (those tests are skipped) | URL of an **empty, disposable** PostgreSQL database. The tests refuse to run if it has tables, and leave it empty | Tests, CI | **Never** point it at production or a database with data you need. Set it in the shell, not in `.env` |
 | `SMOKE_BASE_URL` | Base URL for `.github/scripts/compose_smoke.py` | No | `http://127.0.0.1:8000` | URL | CI only | |
 | `FITCH_SMOKE_EMAIL`, `FITCH_SMOKE_PASSWORD`, `FITCH_SMOKE_EMAIL_2`, `FITCH_SMOKE_PASSWORD_2` | Credentials of the two dedicated smoke-test accounts for `scripts/smoke_test.py` | No (prompted for if unset) | none | Any; passed to the API as JSON, never printed | The operator's shell when running the smoke test; the tests set their own | **Passwords:** set them only for one shell session with `read -rs` (see [Production smoke test](#production-smoke-test)), never in `.env` or a file in the repository |
-| `COMPOSE_PROJECT_NAME` | Docker Compose project name, which prefixes volume names (`<project>_image_data`) | No | The directory name, lowercased (`fitch` for a `Fitch` clone) | Compose project name | CI sets a unique one per run; leave unset in production | Changing it in production points Compose at **new, empty volumes** |
+| `COMPOSE_PROJECT_NAME` | Docker Compose project name, which prefixes volume names (`<project>_image_data`) | No | The directory name, lowercased (`fitch` for a `Fitch` clone) | Compose project name | CI and the [release rehearsal](#restoration-rehearsal) set a unique one per run; leave unset in production | Changing it in production points Compose at **new, empty volumes** |
+| `REHEARSAL_DISPOSABLE_HOST` | Confirms `scripts/rehearsal/rehearse.py` runs on a throwaway Docker host | No | unset (the rehearsal refuses to run) | `yes` | `release-rehearsal.yml` only | **Never set it on the Droplet.** The rehearsal stops, restores and rolls back the deployment in `~/Fitch` and rewrites the user's crontab |
 
 ### Local SQLite
 
@@ -507,6 +508,8 @@ It has two jobs:
 
 Results are in the run's job summary. With the GitHub CLI: `gh run list --workflow backend-validation.yml`, then `gh run view <id>`.
 
+A second workflow, `.github/workflows/release-rehearsal.yml`, rehearses the release, backup, restore and rollback procedures on a disposable runner, with the same isolation. See [Restoration rehearsal](#restoration-rehearsal).
+
 ## DigitalOcean deployment
 
 ### Production server
@@ -602,6 +605,7 @@ A repeatable procedure for updating the existing production deployment. **Only d
 
 All production procedures run on the Droplet, in the deployment checkout (the directory holding `compose.yaml` and the production `.env`, `~/Fitch` below). Each release or backup gets its own **release directory**, readable only by you, for its state, backups and notes:
 
+<!-- rehearsal: procedures-setup -->
 ```bash
 cd ~/Fitch && RELEASE_DIR=~/fitch-releases/$(date -u +%Y%m%dT%H%M%SZ) && export RELEASE_DIR   && mkdir -p "$RELEASE_DIR" && chmod 700 "$RELEASE_DIR" && echo "$RELEASE_DIR"
 ```
@@ -643,6 +647,7 @@ Before continuing:
 
 First run [Identify the running deployment](#identify-the-running-deployment), which writes `deployment.env`. Then tag the image **the running container actually uses**, and check the tag:
 
+<!-- rehearsal: release-keep-image -->
 ```bash
 bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -662,6 +667,7 @@ EOF
 
 Still before maintenance. The running container keeps its image while the new one builds. Set `RELEASE_COMMIT` to the full SHA from step 1:
 
+<!-- rehearsal: release-build -->
 ```bash
 export RELEASE_COMMIT=<full-approved-commit-sha>
 bash -euo pipefail <<'EOF'
@@ -675,7 +681,9 @@ git checkout --detach "$RELEASE_COMMIT"
 docker compose build api
 SERVICE_IMAGE=$(docker compose config --images | grep -- '-api$') || fail "cannot determine the api image name"
 NEW_IMAGE_ID=$(docker image inspect --format '{{ .Id }}' "$SERVICE_IMAGE")
-[ "$NEW_IMAGE_ID" != "$RUNNING_IMAGE_ID" ] || fail "the build produced the running image; nothing to release"
+# Identical when the release doesn't change anything the image is built from (e.g. compose.yaml
+# or Caddyfile only): that's allowed, and the rollback image is the same image.
+[ "$NEW_IMAGE_ID" != "$RUNNING_IMAGE_ID" ] || echo "NOTE: the new build is identical to the running image (no application changes)" >&2
 mkdir "$RELEASE_DIR/release-config"                  # the new release's configuration, kept apart from running-config/
 cp compose.yaml Caddyfile "$RELEASE_DIR/release-config/"
 { echo "RELEASE_COMMIT=$RELEASE_COMMIT"; echo "SERVICE_IMAGE=$SERVICE_IMAGE"; echo "NEW_IMAGE_ID=$NEW_IMAGE_ID"; } >> "$RELEASE_DIR/deployment.env"
@@ -699,6 +707,7 @@ Run [Coordinated backup](#coordinated-backup), then [Verify the backup](#verify-
 
 Migrations run with the **new** image, while the old API is stopped:
 
+<!-- rehearsal: release-migrate -->
 ```bash
 bash -euo pipefail <<'EOF'
 cd ~/Fitch
@@ -711,6 +720,7 @@ EOF
 
 #### 7. Verify the database
 
+<!-- rehearsal: release-verify-db -->
 ```bash
 bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -726,6 +736,7 @@ EOF
 
 #### 8. Start the new version
 
+<!-- rehearsal: release-start -->
 ```bash
 docker compose up -d --no-build --wait --wait-timeout 180 api && docker compose ps
 ```
@@ -736,6 +747,7 @@ docker compose up -d --no-build --wait --wait-timeout 180 api && docker compose 
 
 From your own machine, against the public URL, with certificate validation (never `-k`):
 
+<!-- rehearsal: release-health -->
 ```bash
 curl --fail --silent --show-error https://api.fitch.live/health | grep -Fxq '{"status":"ok"}' && echo "health: ok"
 curl --fail --silent --show-error --dump-header - --output /dev/null https://api.fitch.live/health   # status line and headers
@@ -745,9 +757,15 @@ Then run the [production smoke test](#production-smoke-test). **Any failure here
 
 #### 10. End maintenance
 
-- Restore any paused cron entries ([Stop all writers](#stop-all-writers) saved them in `$RELEASE_DIR/crontab.before`): `crontab "$RELEASE_DIR/crontab.before"`.
-- Record the release: `echo "$(date -u +%FT%TZ) commit=$(git rev-parse HEAD) image=$(docker inspect --format '{{ .Image }}' "$(docker compose ps --quiet api)")" >> ~/fitch-releases/deployments.log`. The image doesn't carry its commit, so this log is the record of what's deployed.
-- Keep the release directory, including the backup, until the next successful release.
+Restore the cron entries that [Stop all writers](#stop-all-writers) paused (saved in `$RELEASE_DIR/crontab.before`), and record the release. The image doesn't carry its commit, so `deployments.log` is the record of what's deployed:
+
+<!-- rehearsal: release-end-maintenance -->
+```bash
+crontab "$RELEASE_DIR/crontab.before"
+echo "$(date -u +%FT%TZ) commit=$(git rev-parse HEAD) image=$(docker inspect --format '{{ .Image }}' "$(docker compose ps --quiet api)")" >> ~/fitch-releases/deployments.log
+```
+
+Keep the release directory, including the backup, until the next successful release.
 
 ### What to do when something fails
 
@@ -763,6 +781,7 @@ A matching Alembic revision only says which migrations ran, not that every data 
 
 **Table sizes after a failed migration**, compared with the backup taken in step 5 (nothing may have written since: the API is still stopped):
 
+<!-- rehearsal: failed-migration-table-sizes -->
 ```bash
 bash -euo pipefail <<'EOF'
 cd ~/Fitch
@@ -779,6 +798,7 @@ Unchanged sizes are, again, only evidence. The rollback's schema check and image
 
 Switches the API back to the image recorded in step 2, using the configuration it ran with. **If a [restore](#restore) is needed, it must have completed and passed its checks first.** The block verifies everything **with the rollback image itself** and starts the API only if every check passes. If it stops, the API stays offline.
 
+<!-- rehearsal: rollback -->
 ```bash
 bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -857,6 +877,7 @@ Every backup contains personal data (emails, password hashes, photos) and the pr
 
 Never assume names: read them from the running containers. This writes `$RELEASE_DIR/deployment.env`, which the other procedures use, and stops if anything doesn't match.
 
+<!-- rehearsal: identify -->
 ```bash
 bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -916,6 +937,7 @@ EOF
 
 The API is the only process that writes to the database and the image files, apart from the [image cleanup command](#cleanup-command) if it's scheduled.
 
+<!-- rehearsal: stop-writers-pause -->
 ```bash
 crontab -l > "$RELEASE_DIR/crontab.before" 2>/dev/null || : > "$RELEASE_DIR/crontab.before"
 grep -v 'backend.image_cleanup' "$RELEASE_DIR/crontab.before" | crontab -     # pause scheduled cleanup
@@ -924,6 +946,7 @@ docker compose stop api
 
 Then check that nothing can write any more:
 
+<!-- rehearsal: stop-writers-check -->
 ```bash
 bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -942,7 +965,13 @@ EOF
 PostgreSQL itself keeps running: the backup needs it. **Writers stay stopped until the backup has been created and verified.**
 
 **When to resume:**
-- **Standalone backup:** after [verification](#verify-the-backup) passes, run `docker compose start api`, then `crontab "$RELEASE_DIR/crontab.before"`, then the health check.
+- **Standalone backup:** after [verification](#verify-the-backup) passes, restart the stopped API container and restore the cron entries, then run the [health check](#9-health-check-and-smoke-test):
+
+  <!-- rehearsal: backup-resume -->
+  ```bash
+  docker compose start api
+  crontab "$RELEASE_DIR/crontab.before"
+  ```
 - **Release:** resume only at [step 8](#8-start-the-new-version) of the release.
 
 ### Coordinated backup
@@ -951,6 +980,7 @@ The one backup procedure, used both on its own and in step 5 of a release. Requi
 - `deployment.env` exists ([Identify the running deployment](#identify-the-running-deployment));
 - **[all writers are stopped](#stop-all-writers).**
 
+<!-- rehearsal: coordinated-backup -->
 ```bash
 bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -1000,6 +1030,7 @@ EOF
 
 Checks the files are intact and readable, and that the database and image archive are consistent: **every image the database references is in the archive.** Run it while writers are still stopped, so the live database still equals the dump.
 
+<!-- rehearsal: verify-backup -->
 ```bash
 bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -1024,6 +1055,7 @@ Archive entries that nothing references (orphans) are harmless; the [cleanup com
 
 A backup on the Droplet's own disk doesn't survive losing the Droplet. From your own machine:
 
+<!-- rehearsal: offsite-copy -->
 ```bash
 scp -r <user>@<droplet>:fitch-releases/<RELEASE>/backup ./fitch-backup-<RELEASE>
 (cd ./fitch-backup-<RELEASE> && sha256sum --check --strict SHA256SUMS)
@@ -1048,6 +1080,7 @@ Restores the database and the images **from one backup set** into the running de
 
 **1. Prepare.** Start a new release directory ([How the procedures are run](#how-the-procedures-are-run)), [identify the deployment](#identify-the-running-deployment) (it works with the API stopped) and [stop all writers](#stop-all-writers). Then set `RESTORE_FROM` to the backup set's directory on the Droplet, copying it back first if needed, and check it:
 
+<!-- rehearsal: restore-prepare -->
 ```bash
 export RESTORE_FROM=~/fitch-releases/<RELEASE>/backup      # the backup set to restore
 bash -euo pipefail <<'EOF'
@@ -1066,6 +1099,7 @@ EOF
 
 **3. Restore the database**, all or nothing:
 
+<!-- rehearsal: restore-db -->
 ```bash
 bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -1083,6 +1117,7 @@ EOF
 
 **4. Stage and check the images**, without touching the live volume:
 
+<!-- rehearsal: restore-stage-images -->
 ```bash
 bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -1104,6 +1139,7 @@ EOF
 
 **5. Replace the live images** with the checked staging copy, then confirm both are identical:
 
+<!-- rehearsal: restore-replace-images -->
 ```bash
 bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -1124,6 +1160,7 @@ File ownership and modes come from the archive (`--numeric-owner`, `-p`, `cp -a`
 
 **6. Standalone restore only: check compatibility with the intended version.** The intended version is the image recorded as running in this restore's `deployment.env`, explicitly tagged for the `api` service, not whichever image happens to carry that name. (Failed-release rollback: skip to [Roll back the application](#roll-back-the-application).)
 
+<!-- rehearsal: restore-check-standalone -->
 ```bash
 bash -euo pipefail <<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
@@ -1142,7 +1179,12 @@ EOF
 
 If it stops because the backup is from a different version, keep the API offline. Then either restore a backup that matches this version, or switch to the version that matches the backup ([Roll back the application](#roll-back-the-application), when you have its `deployment.env`).
 
-**7. Standalone restore only, and only if step 6 passed:** `docker compose up -d --no-build --wait --wait-timeout 180 api`, then the [health check and smoke test](#9-health-check-and-smoke-test), then restore the cron entries.
+**7. Standalone restore only, and only if step 6 passed:** start the API, then run the [health check and smoke test](#9-health-check-and-smoke-test), then restore the cron entries (`crontab "$RELEASE_DIR/crontab.before"`):
+
+<!-- rehearsal: restore-start -->
+```bash
+docker compose up -d --no-build --wait --wait-timeout 180 api
+```
 
 **If only part of a restore succeeds:**
 
@@ -1156,17 +1198,51 @@ If it stops because the backup is from a different version, keep the API offline
 
 ### Restoration rehearsal
 
-**Required before relying on the release, backup or restore procedures in production.** These procedures haven't been executed end to end yet. Rehearse on a **disposable Docker host**, never on the production Droplet's project:
+**Required before relying on the release, backup or restore procedures in production.** `.github/workflows/release-rehearsal.yml` runs these README procedures end to end on a **disposable GitHub-hosted runner**, never on the Droplet:
+- on every pull request to `main` that changes the backend, migrations, Compose or Docker files, dependencies, `scripts/`, this README or `docs/api.md`;
+- manually, with `gh workflow run release-rehearsal.yml -f baseline_ref=<deployed commit> -f release_ref=<candidate>`. The workflow file must be on `main` for manual runs. **The two references must have the same Alembic head:** the ordinary release stage rehearses a release without migrations (migrations are rehearsed with the synthetic versions below). The baseline must also contain #15 phase 1, and the release must descend from it. Other selections are rejected before anything is deployed.
 
-1. Clone the release commit into a directory such as `fitch-rehearsal`, which makes a different Compose project. Create a throwaway `.env`.
-2. Run `docker compose build`, then `docker compose run --rm api alembic upgrade head`, then `docker compose up -d --wait db api`. **Never start Caddy.**
-3. Create data with the [walkthrough](docs/api.md#end-to-end-walkthrough), and register smoke accounts with `scripts/smoke_test.py --register --base-url http://127.0.0.1:8000`. Include at least one uploaded image.
-4. Run [Identify](#identify-the-running-deployment), [Stop all writers](#stop-all-writers), [Coordinated backup](#coordinated-backup) and [Verify](#verify-the-backup), using `cd` into the rehearsal directory instead of `~/Fitch`.
-5. Change the data (delete an item with an image, add another), then [Restore](#restore) steps 1–7 from the backup.
-6. Confirm the data and images match the backup, `image_cleanup` reports nothing to fix, and the smoke test passes. Also practice a failure, for example a corrupted copy of `db.dump`: step 3 must fail and leave the database unchanged.
-7. Rehearse a release with a rollback ([Roll back the application](#roll-back-the-application)).
+Until a run passes for the release commit, treat these procedures as untested. Results are in the run's job summary, and in a sanitized artifact (`release-rehearsal-<run>`): procedure logs, backup manifests, negative-test results and performance figures. It never contains `.env` files, dumps, backups, password hashes or tokens.
 
-Record the date, commit and any corrections to this README. Until this is done, treat these procedures as untested.
+**What it runs**, with `scripts/rehearsal/rehearse.py`:
+
+| Stage | Versions | Checked |
+| --- | --- | --- |
+| Deploy the baseline | N (pull requests: the PR's base commit) | Build, migrate, start `db` and `api`. Persistent fixtures: two users, items in every category, `CLEAN`/`DIRTY` and legacy `NULL` values, six images, three saved outfits with a non-sorted item order |
+| Persistence | N | Restart, removal without volumes, and recreation of `db` and `api`. After each: the full database and image volume, and the fixtures' API responses, identical |
+| Normal release | N → N+1 (pull requests: the PR's test merge commit) | Every release step, the off-Droplet copy, the running image and configuration hash, the cron pause and restore, `deployments.log`; then `scripts/rehearsal/e2e_check.py`, the smoke test and the [API walkthrough](docs/api.md#end-to-end-walkthrough) |
+| Schema-changing release | N+1 → N+2: a real synthetic migration adding `clothing_items.season`, with the model change | The release succeeds, is then treated as failed: [rollback](#roll-back-the-application) without restore **must be refused** ("restore first"). Then the failed-release recovery: restore steps 1–5 in a new release directory, rollback, health and smoke test, data identical to before the release |
+| Failing migration | N+1 → N+2-broken: adds a column and updates every item's notes, then raises | The upgrade fails for that reason; revision, schema, notes, table sizes and images unchanged; rollback **without** restore starts N+1 |
+| Standalone backup and restore | N+1 | Backup, verification, resume; fixtures deliberately changed; restore steps 1–7; data identical to the backup |
+| Negative tests | N+1 | A: a backup copy with a changed archive must fail restore step 1's checksums. B: a truncated `db.dump` with a deliberately updated checksum list must pass step 1 and `pg_restore --list`, then fail restore step 3 **after** the restore has started changing the database, and leave it unchanged. C: an image file missing from the volume must fail backup verification |
+| Performance | N+1 | `GET /items/outfits` for 150 to 100,000 combinations, with the API container limited to 1 CPU and 2 GiB. **Runner measurements, not production ones.** No latency thresholds |
+
+N+2 and N+2-broken are commits made on the runner only, never pushed. After every stage the rehearsal checks that no API container (including one-off ones) runs during backups and restores, that the cron entries are paused and restored exactly, the volume names, the running image, the configuration hash, and that **no Caddy container exists**.
+
+**How results are verified:**
+- **Full state.** At every boundary where nothing writes (backups, failed steps, restores, container lifecycle tests), the rehearsal compares **every row** of `alembic_version`, `users`, `clothing_items`, `outfits` and `outfit_items`, and **every entry of the image volume** (type, mode, owner and SHA-256), with the state captured when the backup was taken or just before the failing step. Smoke-test, end-to-end and benchmark activity happens between these boundaries, never across one. The persistent fixtures' API responses are compared too.
+- **Restore failure evidence (negative B).** While the README's step 3 runs, and only then, the rehearsal sets `log_statement = 'mod'` on the disposable database's `fitch` role, so PostgreSQL logs the restore's own statements. The run must show `DROP`, `CREATE TABLE` and `COPY` statements, then no post-data statement (no index or constraint creation), and the truncation error from `pg_restore`. The full state must still be identical afterwards: the single transaction rolled back. The setting is reset and the reset checked. Production never uses this setting.
+- **Sensitive data stays on the runner.** Full states contain password hashes. Only row counts, file counts and a SHA-256 fingerprint are reported, and differences name the place, never the value.
+
+**What's uploaded, and cleanup:**
+- **Artifact scan.** Before anything is published (job summary or artifact), every result file must be on the allowlist and UTF-8 text. It must contain none of the run's generated passwords and secrets, bearer tokens, JWTs, credential-bearing URLs, password hashes or secret assignments. Otherwise nothing is uploaded and the job fails.
+- **Cleanup removes only what the run created.** The rehearsal records each resource just before creating it, after checking it didn't exist: `~/Fitch`, `~/fitch-releases`, the crontab, the Compose project's containers, volumes and networks, staging volumes, image tags, and its private files. Cleanup removes exactly those, then checks they're gone. If the rehearsal refuses to start because, for example, `~/Fitch` already exists, that directory is never touched.
+
+**How the procedures are extracted.** Each procedure block above is preceded by a marker, `<!-- rehearsal: NAME -->`, that the rehearsal looks up. The README of the release commit is copied before anything is checked out, so older versions never change the procedures under test. `tests/test_docs.py` checks every marker exists exactly once, in order, on a `bash` block that passes `bash -n`. **Keep the markers when editing a procedure.** Unknown, duplicate, missing or malformed markers, and any `<placeholder>` left in a block, stop the rehearsal.
+
+**The only text changes made to a procedure**, for the disposable environment:
+
+| Procedure (marker) | README text | Replaced with |
+| --- | --- | --- |
+| `release-build` | `<full-approved-commit-sha>` | The release commit's full SHA (N+1, N+2 or N+2-broken) |
+| `release-health` | `https://api.fitch.live` | `http://127.0.0.1:8000`: the API port published on the runner (there's no Caddy and no TLS) |
+| `offsite-copy` | `scp -r <user>@<droplet>:fitch-releases/<RELEASE>/backup` | `cp -r ~/fitch-releases/<RELEASE>/backup`, a local copy instead of a transfer |
+| `offsite-copy` | `<RELEASE>` | The release directory's name |
+| `restore-prepare` | `<RELEASE>` | The name of the release directory holding the backup set to restore |
+
+Otherwise the blocks run exactly as written: from a script file with `set -e` added in front (as an operator stops at the first error), in `~/Fitch`, with `RELEASE_DIR`, `RESTORE_FROM` and `RELEASE_COMMIT` kept between blocks as in one shell. The environment differs from the Droplet in these ways only: a unique `COMPOSE_PROJECT_NAME`, a throwaway `.env`, a test crontab (an unrelated entry plus a dummy image cleanup entry), and the clone's `origin` is the runner's checkout. Commands the README gives inline rather than in a block (`docker compose stop api` when a release fails, `crontab "$RELEASE_DIR/crontab.before"` after a rollback or restore) are run as written.
+
+**Not covered by the rehearsal, so still unverified:** Caddy, public HTTPS and certificates (Caddy is never started; the `api` configuration hash doesn't cover Caddy's loaded configuration); `gh run list` in release step 1; an actual transfer off the Droplet (`scp`); the production infrastructure: the Droplet, its firewall, its resources and production performance. Those are checked in production by the owner (#15 phase 3).
 
 ## Troubleshooting
 

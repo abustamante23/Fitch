@@ -43,6 +43,8 @@ This is a documentation-only change; no backend code, migrations or tests were m
 >
 > Tests: `tests/test_legacy_items.py` and new PostgreSQL concurrency tests in `tests/test_outfit_integrity.py` (CI now requires 23 PostgreSQL outfit tests). Phases 2–4 remain open, and #15 stays open until they're done.
 
+> **Update (issue #15, phase 2):** `.github/workflows/release-rehearsal.yml` rehearses the README's release, backup, restore and rollback procedures end to end on a disposable GitHub runner, never on production. The procedures are extracted from the README by `<!-- rehearsal: … -->` markers, with five documented substitutions. It covers a normal release, a schema-changing release refused by the rollback checks and recovered by restore and rollback, a failing migration rolled back without restore, a standalone backup and restore, persistence across container restart, removal and recreation, three further negative recovery tests (checksum mismatch, corrupted dump, missing image), full database and image-volume comparisons at every backup and restore boundary, an end-to-end API check and a benchmark on a 1-CPU, 2-GiB container. Details: README "Restoration rehearsal". Release step 3 no longer stops when the new image is identical to the running one (a configuration-only release). **The procedures count as rehearsed only once the workflow has passed for the release commit.** Caddy, HTTPS and production measurements remain for phase 3.
+
 ## Current status (November 28, 2026)
 
 | Area | Status |
@@ -54,7 +56,7 @@ This is a documentation-only change; no backend code, migrations or tests were m
 | Outfit generation API | Complete (#11) |
 | Docker, Compose, Caddy configuration | Complete (#31) |
 | Documentation, CI on `main` | Complete with #14 (this update) |
-| End-to-end validation and release blockers | **Open: #15.** Phase 1 (defect fixes) is in review: the `POST /outfits` race, consistent outfit reads, `NULL` legacy columns, the Windows test portability. Still to do: phase 2 (disposable Docker rehearsal, `release-rehearsal.yml`), phase 3 (production checks and release by the owner, including the read-only `NULL`-column count and performance measurements), phase 4 (Android acceptance with #19, #22, #28) |
+| End-to-end validation and release blockers | **Open: #15.** Phase 1 (defect fixes: the `POST /outfits` race, consistent outfit reads, `NULL` legacy columns, the Windows test portability) is merged. Phase 2 (disposable Docker rehearsal, `release-rehearsal.yml`) is in review. Still to do: phase 3 (production checks and release by the owner, including the read-only `NULL`-column count and performance measurements), phase 4 (Android acceptance with #19, #22, #28) |
 | Android integration | Open: FE-01 #19 (production base URL), FE-04 #22 (backend generation), FE-10 #28 (refresh after deletion) |
 | Repository hygiene | Open: #38 |
 | Production deployment | **Not yet updated.** Nobody has verified that production runs the latest reviewed `main`, and the next release is deferred until #15 is done and reviewed |

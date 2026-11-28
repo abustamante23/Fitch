@@ -51,9 +51,22 @@ public class ImageLoader {
             return;
         }
 
-        // Set Tag for recycled view checking
-        imageView.setTag(targetUri);
-        imageView.setImageResource(placeholderResId);
+        // Avoid wiping out current image if view is already tagged with this exact URI
+        boolean isAlreadyLoadingSameUri = targetUri.equals(imageView.getTag());
+        if (!isAlreadyLoadingSameUri) {
+            imageView.setTag(targetUri);
+            try {
+                androidx.swiperefreshlayout.widget.CircularProgressDrawable progress =
+                        new androidx.swiperefreshlayout.widget.CircularProgressDrawable(context);
+                progress.setStrokeWidth(5f);
+                progress.setCenterRadius(24f);
+                progress.setColorSchemeColors(0xFF2E7D32);
+                progress.start();
+                imageView.setImageDrawable(progress);
+            } catch (Exception e) {
+                imageView.setImageResource(placeholderResId);
+            }
+        }
 
         // 2. Asynchronous Background Loading
         executor.execute(() -> {

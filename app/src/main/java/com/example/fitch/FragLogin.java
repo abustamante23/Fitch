@@ -13,6 +13,7 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
+import androidx.navigation.NavOptions;
 import androidx.navigation.Navigation;
 
 import com.google.android.material.textfield.TextInputLayout;
@@ -46,6 +47,10 @@ public class FragLogin extends Fragment {
             Navigation.findNavController(v).navigate(R.id.navigation_register);
         });
 
+        // Reset the static login redirect guard when this screen is created,
+        // so rapid auth navigation doesn't get stuck behind a stale flag.
+        ApiErrorHelper.resetLoginRedirectGuard();
+
         return view;
     }
 
@@ -55,7 +60,10 @@ public class FragLogin extends Fragment {
         // Check if already logged in once view is fully created and attached to NavController
         if (AuthManager.getToken(getContext()) != null) {
             try {
-                Navigation.findNavController(view).navigate(R.id.navigation_wardrobe);
+                NavOptions navOptions = new NavOptions.Builder()
+                        .setPopUpTo(R.id.nav_graph, true)
+                        .build();
+                Navigation.findNavController(view).navigate(R.id.navigation_wardrobe, null, navOptions);
             } catch (Exception e) {
                 e.printStackTrace();
             }
@@ -89,26 +97,47 @@ public class FragLogin extends Fragment {
         UserLogin userLogin = new UserLogin(email, password);
         ApiService apiService = ApiClient.getClient(getContext()).create(ApiService.class);
 
+        btnLogin.setEnabled(false);
+        btnLogin.setText("Logging in...");
+
         apiService.login(userLogin).enqueue(new Callback<TokenResponse>() {
             @Override
             public void onResponse(Call<TokenResponse> call, Response<TokenResponse> response) {
+                if (ApiErrorHelper.handleUnauthorizedIfNeeded(FragLogin.this, response)) {
+                    btnLogin.setEnabled(true);
+                    btnLogin.setText("Login");
+                    return;
+                }
                 if (response.isSuccessful() && response.body() != null) {
                     String token = response.body().getAccessToken();
                     AuthManager.saveToken(getContext(), token);
-                    Toast.makeText(getContext(), "Login successful!", Toast.LENGTH_SHORT).show();
-                    if (isAdded() && getView() != null) {
-                        Navigation.findNavController(getView()).navigate(R.id.navigation_wardrobe);
+                    ApiErrorHelper.showToastSafe(FragLogin.this, "Login successful!");
+                    if (ApiErrorHelper.isFragmentAlive(FragLogin.this) && getView() != null) {
+                        NavOptions navOptions = new NavOptions.Builder()
+                                .setPopUpTo(R.id.nav_graph, true)
+                                .build();
+                        Navigation.findNavController(getView()).navigate(R.id.navigation_wardrobe, null, navOptions);
                     }
                 } else {
-                    tilPassword.setError("Invalid email or password");
-                    etPassword.requestFocus();
+                    String errorMsg = ApiErrorHelper.parseErrorMessage(response, "Invalid email or password");
+                    ApiErrorHelper.runOnMainIfAlive(FragLogin.this, () -> {
+                        if (tilPassword != null) tilPassword.setError(errorMsg);
+                        if (etPassword != null) etPassword.requestFocus();
+                    });
                 }
+                ApiErrorHelper.runOnMainIfAlive(FragLogin.this, () -> {
+                    btnLogin.setEnabled(true);
+                    btnLogin.setText("Login");
+                });
             }
 
             @Override
             public void onFailure(Call<TokenResponse> call, Throwable t) {
-                t.printStackTrace();
-                Toast.makeText(getContext(), "Network error: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                ApiErrorHelper.runOnMainIfAlive(FragLogin.this, () -> {
+                    Toast.makeText(requireContext(), ApiErrorHelper.getNetworkErrorMessage(t), Toast.LENGTH_SHORT).show();
+                    btnLogin.setEnabled(true);
+                    btnLogin.setText("Login");
+                });
             }
         });
     }

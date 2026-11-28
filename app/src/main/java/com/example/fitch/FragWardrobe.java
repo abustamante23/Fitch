@@ -1,17 +1,20 @@
 package com.example.fitch;
 
 import android.app.AlertDialog;
+import android.graphics.Color;
 import android.os.Bundle;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.ProgressBar;
 import android.widget.SearchView;
-import android.widget.Toast;
+import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
+import androidx.navigation.NavOptions;
 import androidx.navigation.Navigation;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -31,13 +34,18 @@ public class FragWardrobe extends Fragment {
 
     private RecyclerView recyclerView;
     private AdaptWardrobe adapter;
+    private ProgressBar progressWardrobe;
+    private TextView tvWardrobeEmptyOrError;
 
     // Initialize lists immediately to avoid null pointer exceptions
-    private List<ClothingItem> entireList = new ArrayList<>();
-    private List<ClothingItem> displayedList = new ArrayList<>();
+    private final List<ClothingItem> entireList = new ArrayList<>();
+    private final List<ClothingItem> displayedList = new ArrayList<>();
 
     private String currentCategory = "ALL";
     private String currentSearch = "";
+    private boolean isLoading = false;
+    private boolean hasLoadError = false;
+    private String lastErrorMessage = "";
 
     @Nullable
     @Override
@@ -45,7 +53,12 @@ public class FragWardrobe extends Fragment {
         View view = inflater.inflate(R.layout.frag_wardrobe, container, false);
 
         recyclerView = view.findViewById(R.id.recyclerViewWardrobe);
-        recyclerView.setLayoutManager(new GridLayoutManager(getContext(), 2));
+        progressWardrobe = view.findViewById(R.id.progressWardrobe);
+        tvWardrobeEmptyOrError = view.findViewById(R.id.tvWardrobeEmptyOrError);
+        int spanCount = getResources().getConfiguration().orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                ? 4
+                : 2;
+        recyclerView.setLayoutManager(new GridLayoutManager(getContext(), spanCount));
 
         adapter = new AdaptWardrobe(displayedList, new AdaptWardrobe.OnItemListener() {
             @Override
@@ -62,7 +75,9 @@ public class FragWardrobe extends Fragment {
                 bundle.putBoolean("item_waterproof", item.isWaterproof());
                 bundle.putString("item_image_uri", item.getImageUri());
 
-                Navigation.findNavController(requireView()).navigate(R.id.navigation_add_item, bundle);
+                if (ApiErrorHelper.isFragmentAlive(FragWardrobe.this) && getView() != null) {
+                    Navigation.findNavController(getView()).navigate(R.id.navigation_add_item, bundle);
+                }
             }
 
             @Override
@@ -88,7 +103,10 @@ public class FragWardrobe extends Fragment {
         Button btnLogout = view.findViewById(R.id.btnLogout);
         btnLogout.setOnClickListener(v -> {
             AuthManager.clearToken(getContext());
-            Navigation.findNavController(v).navigate(R.id.navigation_login);
+            NavOptions navOptions = new NavOptions.Builder()
+                    .setPopUpTo(R.id.nav_graph, true)
+                    .build();
+            Navigation.findNavController(v).navigate(R.id.navigation_login, null, navOptions);
         });
 
         // Fetch data from backend on startup
@@ -136,44 +154,91 @@ public class FragWardrobe extends Fragment {
         fetchWardrobeItemsFromBackend();
     }
 
+    private void setLoadingState(boolean loading) {
+        isLoading = loading;
+        ApiErrorHelper.runOnMainIfAlive(this, () -> {
+            if (progressWardrobe != null) {
+                progressWardrobe.setVisibility(loading ? View.VISIBLE : View.GONE);
+            }
+            if (loading && tvWardrobeEmptyOrError != null) {
+                tvWardrobeEmptyOrError.setVisibility(View.GONE);
+            }
+            updateWardrobeVisibility();
+        });
+    }
+
+    private void updateWardrobeVisibility() {
+        if (recyclerView == null || tvWardrobeEmptyOrError == null) return;
+
+        if (isLoading) {
+            recyclerView.setVisibility(View.INVISIBLE);
+            tvWardrobeEmptyOrError.setVisibility(View.GONE);
+            return;
+        }
+
+        if (hasLoadError && entireList.isEmpty()) {
+            recyclerView.setVisibility(View.INVISIBLE);
+            tvWardrobeEmptyOrError.setTextColor(Color.parseColor("#B00020"));
+            tvWardrobeEmptyOrError.setText(lastErrorMessage.isEmpty() ? "Failed to load wardrobe." : lastErrorMessage);
+            tvWardrobeEmptyOrError.setVisibility(View.VISIBLE);
+            return;
+        }
+
+        if (displayedList.isEmpty()) {
+            recyclerView.setVisibility(View.INVISIBLE);
+            tvWardrobeEmptyOrError.setTextColor(Color.parseColor("#666666"));
+            if (entireList.isEmpty()) {
+                tvWardrobeEmptyOrError.setText("Your wardrobe is empty. Tap + to add your first clothing item.");
+            } else {
+                tvWardrobeEmptyOrError.setText("No clothing items match your current filter.");
+            }
+            tvWardrobeEmptyOrError.setVisibility(View.VISIBLE);
+        } else {
+            tvWardrobeEmptyOrError.setVisibility(View.GONE);
+            recyclerView.setVisibility(View.VISIBLE);
+        }
+    }
+
     private void fetchWardrobeItemsFromBackend() {
+        setLoadingState(true);
         ApiService apiService = ApiClient.getClient(getContext()).create(ApiService.class);
 
         apiService.getItems(null).enqueue(new Callback<List<ClothingItem>>() {
             @Override
-            public void onResponse(Call<List<ClothingItem>> call, Response<List<ClothingItem>> response) {
+            public void onResponse(@NonNull Call<List<ClothingItem>> call, @NonNull Response<List<ClothingItem>> response) {
+                if (ApiErrorHelper.handleUnauthorizedIfNeeded(FragWardrobe.this, response)) {
+                    setLoadingState(false);
+                    return;
+                }
                 if (response.isSuccessful() && response.body() != null) {
-                    if (isAdded() && getActivity() != null) {
-                        requireActivity().runOnUiThread(() -> {
-                            entireList.clear();
-                            entireList.addAll(response.body());
-                            filterClothes(); // Re-apply filters and update RecyclerView
-                        });
-                    }
-                } else {
-                    if (isAdded() && getActivity() != null) {
-                        requireActivity().runOnUiThread(() -> {
-                            if (response.code() == 401) {
-                                AuthManager.clearToken(getContext());
-                                if (getView() != null) {
-                                    Navigation.findNavController(getView()).navigate(R.id.navigation_login);
-                                }
-                            } else {
-                                Toast.makeText(getContext(), "Failed to load wardrobe: " + response.code(), Toast.LENGTH_SHORT).show();
-                            }
-                        });
-                    }
+                    ApiErrorHelper.runOnMainIfAlive(FragWardrobe.this, () -> {
+                        hasLoadError = false;
+                        lastErrorMessage = "";
+                        entireList.clear();
+                        entireList.addAll(response.body());
+                        setLoadingState(false);
+                        filterClothes();
+                    });
+                    } else {
+                    String errorMsg = ApiErrorHelper.parseErrorMessage(response, "Failed to load wardrobe");
+                    ApiErrorHelper.runOnMainIfAlive(FragWardrobe.this, () -> {
+                        hasLoadError = true;
+                        lastErrorMessage = errorMsg;
+                        setLoadingState(false);
+                        ApiErrorHelper.showToastSafe(FragWardrobe.this, errorMsg);
+                    });
                 }
             }
 
             @Override
-            public void onFailure(Call<List<ClothingItem>> call, Throwable t) {
-                t.printStackTrace();
-                if (isAdded() && getActivity() != null) {
-                    requireActivity().runOnUiThread(() -> {
-                        Toast.makeText(getContext(), "Network error: " + t.getMessage(), Toast.LENGTH_SHORT).show();
-                    });
-                }
+            public void onFailure(@NonNull Call<List<ClothingItem>> call, @NonNull Throwable t) {
+                String netMsg = ApiErrorHelper.getNetworkErrorMessage(t);
+                ApiErrorHelper.runOnMainIfAlive(FragWardrobe.this, () -> {
+                    hasLoadError = true;
+                    lastErrorMessage = netMsg;
+                    setLoadingState(false);
+                    ApiErrorHelper.showToastSafe(FragWardrobe.this, netMsg);
+                });
             }
         });
     }
@@ -183,32 +248,41 @@ public class FragWardrobe extends Fragment {
         apiService.deleteItem(itemId).enqueue(new Callback<Void>() {
             @Override
             public void onResponse(Call<Void> call, Response<Void> response) {
+                if (ApiErrorHelper.handleUnauthorizedIfNeeded(FragWardrobe.this, response)) {
+                    return;
+                }
                 if (response.isSuccessful()) {
-                    Toast.makeText(getContext(), "Item deleted", Toast.LENGTH_SHORT).show();
+                    ApiErrorHelper.showToastSafe(FragWardrobe.this, "Item deleted");
                     fetchWardrobeItemsFromBackend(); // Refresh list
                 } else {
-                    Toast.makeText(getContext(), "Failed to delete item", Toast.LENGTH_SHORT).show();
+                    String errorMsg = ApiErrorHelper.parseErrorMessage(response, "Failed to delete item");
+                    ApiErrorHelper.showToastSafe(FragWardrobe.this, errorMsg);
                 }
             }
 
             @Override
             public void onFailure(Call<Void> call, Throwable t) {
-                Toast.makeText(getContext(), "Network error: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                ApiErrorHelper.showToastSafe(FragWardrobe.this, ApiErrorHelper.getNetworkErrorMessage(t));
             }
         });
     }
 
     private void filterClothes() {
         displayedList.clear();
+        String queryLower = currentSearch != null ? currentSearch.toLowerCase() : "";
 
         for (ClothingItem item : entireList) {
-            boolean matchCategory = currentCategory.equalsIgnoreCase("ALL") || item.getCategory().equalsIgnoreCase(currentCategory);
-            boolean matchSearch = item.getItemName().toLowerCase().contains(currentSearch.toLowerCase()) || item.getCategory().toLowerCase().contains(currentSearch.toLowerCase());
+            String cat = item.getCategory() != null ? item.getCategory() : "";
+            String itemName = item.getItemName() != null ? item.getItemName() : "";
+
+            boolean matchCategory = currentCategory.equalsIgnoreCase("ALL") || cat.equalsIgnoreCase(currentCategory);
+            boolean matchSearch = itemName.toLowerCase().contains(queryLower) || cat.toLowerCase().contains(queryLower);
 
             if (matchCategory && matchSearch) {
                 displayedList.add(item);
             }
         }
         adapter.notifyDataSetChanged();
+        updateWardrobeVisibility();
     }
 }

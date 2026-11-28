@@ -30,6 +30,9 @@ public interface ApiService {
     @GET("outfits")
     Call<List<OutfitRead>> getOutfits();
 
+    @GET("items/outfits")
+    Call<List<OutfitRecommendation>> getOutfitRecommendations();
+
     @POST("outfits")
     Call<OutfitRead> createOutfit(@Body OutfitCreate body);
 

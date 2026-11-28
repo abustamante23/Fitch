@@ -45,11 +45,15 @@ public class FragAddItem extends Fragment {
 
     private ImageView imgCapturedPreview;
     private TextView imageError;
+    private TextView tvScreenTitle;
+    private EditText userItemName;
+    private EditText userColor;
     private ActivityResultLauncher<Intent> cameraLauncher;
     private ActivityResultLauncher<Intent> galleryLauncher;
     private ActivityResultLauncher<String> requestPermissionLauncher;
     private Bitmap capturedBitmap = null;
     private boolean hasSelectedNewImage = false;
+    private boolean isSubmitting = false;
 
     private Spinner userCategory;
     private Spinner userPattern;
@@ -62,6 +66,9 @@ public class FragAddItem extends Fragment {
     private int editingItemId = -1; // -1 means creating new, otherwise editing this ID
     private Uri photoUri = null;
     private String existingImagePath = null;
+    private int saveSessionId = 0;
+    private String rotationTempFilePath = null;
+    private Button btnAddToWardrobe;
 
     @Nullable
     @Override
@@ -70,10 +77,11 @@ public class FragAddItem extends Fragment {
 
         imgCapturedPreview = view.findViewById(R.id.imgCapturedPreview);
         imageError = view.findViewById(R.id.imageError);
+        tvScreenTitle = view.findViewById(R.id.tvScreenTitle);
         TextView btnBack = view.findViewById(R.id.btnBack);
-        Button btnAddToWardrobe = view.findViewById(R.id.btnAddToWardrobe);
-        EditText userItemName = view.findViewById(R.id.userItemName);
-        EditText userColor = view.findViewById(R.id.userColor);
+        btnAddToWardrobe = view.findViewById(R.id.btnAddToWardrobe);
+        userItemName = view.findViewById(R.id.userItemName);
+        userColor = view.findViewById(R.id.userColor);
 
         userCategory = view.findViewById(R.id.userCategory);
         userPattern = view.findViewById(R.id.userPattern);
@@ -174,6 +182,10 @@ public class FragAddItem extends Fragment {
                 imageError.setVisibility(View.GONE);
             }
 
+            if (tvScreenTitle != null) {
+                tvScreenTitle.setText("Edit Item");
+            }
+
             btnAddToWardrobe.setText("Save Changes");
         }
 
@@ -193,7 +205,7 @@ public class FragAddItem extends Fragment {
                             }
                         } catch (Exception e) {
                             e.printStackTrace();
-                            Toast.makeText(getContext(), "Failed to load captured photo", Toast.LENGTH_SHORT).show();
+                            ApiErrorHelper.showToastSafe(FragAddItem.this, "Failed to load captured photo");
                         }
                     }
                 }
@@ -214,7 +226,7 @@ public class FragAddItem extends Fragment {
                             }
                         } catch (Exception e) {
                             e.printStackTrace();
-                            Toast.makeText(getContext(), "Failed to load image from gallery", Toast.LENGTH_SHORT).show();
+                            ApiErrorHelper.showToastSafe(FragAddItem.this, "Failed to load image from gallery");
                         }
                     }
                 }
@@ -227,7 +239,7 @@ public class FragAddItem extends Fragment {
                     if (isGranted) {
                         openCameraX();
                     } else {
-                        Toast.makeText(getContext(), "Camera permission is required to take photos", Toast.LENGTH_SHORT).show();
+                        ApiErrorHelper.showToastSafe(FragAddItem.this, "Camera permission is required to take photos");
                     }
                 }
         );
@@ -253,6 +265,7 @@ public class FragAddItem extends Fragment {
 
         // Add or Update Wardrobe Click
         btnAddToWardrobe.setOnClickListener(v -> {
+            if (isSubmitting) return;
             String name = userItemName.getText().toString().trim();
             String category = userCategory.getSelectedItem().toString().toUpperCase();
             String primary_color = userColor.getText().toString().trim();
@@ -283,11 +296,20 @@ public class FragAddItem extends Fragment {
             }
 
             if (!isValid) return;
+            isSubmitting = true;
 
-            btnAddToWardrobe.setEnabled(false);
-            btnAddToWardrobe.setText("Saving...");
+            Button activeBtn = getActiveSubmitButton();
+            if (activeBtn != null) {
+                activeBtn.setEnabled(false);
+                activeBtn.setText("Saving...");
+            }
+
+            final int activeSession = ++saveSessionId;
 
             ClothingItem item = new ClothingItem(name, category, primary_color, pattern, formality, warmth, waterproof);
+            if (editingItemId != -1 && existingImagePath != null && !existingImagePath.isEmpty()) {
+                item.setImageUri(existingImagePath);
+            }
             ApiService apiService = ApiClient.getClient(getContext()).create(ApiService.class);
 
             if (editingItemId != -1) {
@@ -295,34 +317,60 @@ public class FragAddItem extends Fragment {
                 apiService.updateItem(editingItemId, item).enqueue(new Callback<ClothingItem>() {
                     @Override
                     public void onResponse(Call<ClothingItem> call, Response<ClothingItem> response) {
+                        if (ApiErrorHelper.handleUnauthorizedIfNeeded(FragAddItem.this, response)) {
+                            Button activeBtn = getActiveSubmitButton();
+                            if (activeBtn != null) {
+                                activeBtn.setEnabled(true);
+                                activeBtn.setText("Save Changes");
+                            }
+                            isSubmitting = false;
+                            return;
+                        }
                         if (response.isSuccessful()) {
                             if (hasSelectedNewImage && capturedBitmap != null) {
-                                btnAddToWardrobe.setText("Uploading Image...");
-                                uploadImageToBackend(editingItemId, capturedBitmap, () -> {
+                                Button activeBtn = getActiveSubmitButton();
+                                if (activeBtn != null) activeBtn.setText("Uploading Image...");
+                                uploadImageToBackend(editingItemId, capturedBitmap, activeSession, () -> {
                                     getParentFragmentManager().setFragmentResult("addItemRequestKey", new Bundle());
-                                    Toast.makeText(getContext(), "Item updated successfully!", Toast.LENGTH_SHORT).show();
+                                    ApiErrorHelper.showToastSafe(FragAddItem.this, "Item updated successfully!");
                                     Navigation.findNavController(v).popBackStack();
                                 }, () -> {
-                                    btnAddToWardrobe.setEnabled(true);
-                                    btnAddToWardrobe.setText("Save Changes");
+                                    Button aBtn = getActiveSubmitButton();
+                                    if (aBtn != null) {
+                                        aBtn.setEnabled(true);
+                                        aBtn.setText("Save Changes");
+                                    }
                                 });
                             } else {
+                                isSubmitting = false;
                                 getParentFragmentManager().setFragmentResult("addItemRequestKey", new Bundle());
-                                Toast.makeText(getContext(), "Item updated successfully!", Toast.LENGTH_SHORT).show();
+                                ApiErrorHelper.showToastSafe(FragAddItem.this, "Item updated successfully!");
                                 Navigation.findNavController(v).popBackStack();
                             }
                         } else {
-                            btnAddToWardrobe.setEnabled(true);
-                            btnAddToWardrobe.setText("Save Changes");
-                            Toast.makeText(getContext(), "Server error: " + response.code(), Toast.LENGTH_SHORT).show();
+                            Button aBtn = getActiveSubmitButton();
+                            if (aBtn != null) {
+                                aBtn.setEnabled(true);
+                                aBtn.setText("Save Changes");
+                            }
+                            isSubmitting = false;
+                            String errorMsg = ApiErrorHelper.parseErrorMessage(response, "Server error");
+                            ApiErrorHelper.showToastSafe(FragAddItem.this, errorMsg);
                         }
                     }
 
                     @Override
                     public void onFailure(Call<ClothingItem> call, Throwable t) {
-                        btnAddToWardrobe.setEnabled(true);
-                        btnAddToWardrobe.setText("Save Changes");
-                        Toast.makeText(getContext(), "Network error: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                        isSubmitting = false;
+                        String resetLabel = (editingItemId != -1) ? "Save Changes" : "Add to Wardrobe";
+                        ApiErrorHelper.runOnMainIfAlive(FragAddItem.this, () -> {
+                            Button aBtn = getActiveSubmitButton();
+                            if (aBtn != null) {
+                                aBtn.setEnabled(true);
+                                aBtn.setText(resetLabel);
+                            }
+                        });
+                        ApiErrorHelper.showToastSafe(FragAddItem.this, ApiErrorHelper.getNetworkErrorMessage(t));
                     }
                 });
             } else {
@@ -330,35 +378,61 @@ public class FragAddItem extends Fragment {
                 apiService.addItem(item).enqueue(new Callback<ClothingItem>() {
                     @Override
                     public void onResponse(Call<ClothingItem> call, Response<ClothingItem> response) {
+                        if (ApiErrorHelper.handleUnauthorizedIfNeeded(FragAddItem.this, response)) {
+                            Button activeBtn = getActiveSubmitButton();
+                            if (activeBtn != null) {
+                                activeBtn.setEnabled(true);
+                                activeBtn.setText("Add to Wardrobe");
+                            }
+                            isSubmitting = false;
+                            return;
+                        }
                         if (response.isSuccessful() && response.body() != null) {
                             ClothingItem createdItem = response.body();
                             if (capturedBitmap != null) {
-                                btnAddToWardrobe.setText("Uploading Image...");
-                                uploadImageToBackend(createdItem.getId(), capturedBitmap, () -> {
+                                Button activeBtn = getActiveSubmitButton();
+                                if (activeBtn != null) activeBtn.setText("Uploading Image...");
+                                uploadImageToBackend(createdItem.getId(), capturedBitmap, activeSession, () -> {
                                     getParentFragmentManager().setFragmentResult("addItemRequestKey", new Bundle());
-                                    Toast.makeText(getContext(), "Item added to wardrobe!", Toast.LENGTH_SHORT).show();
+                                    ApiErrorHelper.showToastSafe(FragAddItem.this, "Item added to wardrobe!");
                                     Navigation.findNavController(v).popBackStack();
                                 }, () -> {
-                                    btnAddToWardrobe.setEnabled(true);
-                                    btnAddToWardrobe.setText("Add to Wardrobe");
+                                    Button aBtn = getActiveSubmitButton();
+                                    if (aBtn != null) {
+                                        aBtn.setEnabled(true);
+                                        aBtn.setText("Add to Wardrobe");
+                                    }
                                 });
                             } else {
+                                isSubmitting = false;
                                 getParentFragmentManager().setFragmentResult("addItemRequestKey", new Bundle());
-                                Toast.makeText(getContext(), "Item added to wardrobe!", Toast.LENGTH_SHORT).show();
+                                ApiErrorHelper.showToastSafe(FragAddItem.this, "Item added to wardrobe!");
                                 Navigation.findNavController(v).popBackStack();
                             }
                         } else {
-                            btnAddToWardrobe.setEnabled(true);
-                            btnAddToWardrobe.setText("Add to Wardrobe");
-                            Toast.makeText(getContext(), "Server error: " + response.code(), Toast.LENGTH_SHORT).show();
+                            Button aBtn = getActiveSubmitButton();
+                            if (aBtn != null) {
+                                aBtn.setEnabled(true);
+                                aBtn.setText("Add to Wardrobe");
+                            }
+                            isSubmitting = false;
+                            String errorMsg = ApiErrorHelper.parseErrorMessage(response, "Server error");
+                            ApiErrorHelper.showToastSafe(FragAddItem.this, errorMsg);
                         }
                     }
 
                     @Override
                     public void onFailure(Call<ClothingItem> call, Throwable t) {
-                        btnAddToWardrobe.setEnabled(true);
-                        btnAddToWardrobe.setText("Add to Wardrobe");
-                        Toast.makeText(getContext(), "Network error: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                        isSubmitting = false;
+                        String resetLabel = (editingItemId != -1) ? "Save Changes" : "Add to Wardrobe";
+                        ApiErrorHelper.runOnMainIfAlive(FragAddItem.this, () -> {
+                            Button aBtn = getActiveSubmitButton();
+                            if (aBtn != null) {
+                                aBtn.setEnabled(true);
+                                aBtn.setText(resetLabel);
+                            }
+                        });
+                        ApiErrorHelper.showToastSafe(FragAddItem.this, ApiErrorHelper.getNetworkErrorMessage(t));
                     }
                 });
             }
@@ -367,11 +441,149 @@ public class FragAddItem extends Fragment {
         return view;
     }
 
-    private void uploadImageToBackend(int itemId, Bitmap bitmap, Runnable onSuccess, Runnable onFailure) {
+    @Override
+    public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
+        super.onViewCreated(view, savedInstanceState);
+        if (savedInstanceState != null) {
+            editingItemId = savedInstanceState.getInt("editing_item_id", editingItemId);
+            hasSelectedNewImage = savedInstanceState.getBoolean("has_selected_new_image", hasSelectedNewImage);
+            existingImagePath = savedInstanceState.getString("existing_image_path", existingImagePath);
+            String savedPhotoUri = savedInstanceState.getString("photo_uri");
+            if (savedPhotoUri != null) {
+                photoUri = Uri.parse(savedPhotoUri);
+            }
+            String capturedPath = savedInstanceState.getString("captured_bitmap_path");
+            if (capturedPath != null && new File(capturedPath).exists()) {
+                capturedBitmap = ImageUtils.loadOrientedBitmap(capturedPath);
+                if (capturedBitmap != null) {
+                    imgCapturedPreview.setImageBitmap(capturedBitmap);
+                    imageError.setVisibility(View.GONE);
+                }
+            }
+
+            // Restore form input state
+            String savedName = savedInstanceState.getString("form_item_name");
+            if (savedName != null && userItemName != null) {
+                userItemName.setText(savedName);
+            }
+            String savedColor = savedInstanceState.getString("form_item_color");
+            if (savedColor != null && userColor != null) {
+                userColor.setText(savedColor);
+            }
+            String savedCategory = savedInstanceState.getString("form_category");
+            if (savedCategory != null && userCategory != null && userCategory.getAdapter() != null) {
+                for (int i = 0; i < userCategory.getAdapter().getCount(); i++) {
+                    if (savedCategory.equals(String.valueOf(userCategory.getAdapter().getItem(i)))) {
+                        userCategory.setSelection(i);
+                        break;
+                    }
+                }
+            }
+            String savedPattern = savedInstanceState.getString("form_pattern");
+            if (savedPattern != null && userPattern != null && userPattern.getAdapter() != null) {
+                for (int i = 0; i < userPattern.getAdapter().getCount(); i++) {
+                    if (savedPattern.equals(String.valueOf(userPattern.getAdapter().getItem(i)))) {
+                        userPattern.setSelection(i);
+                        break;
+                    }
+                }
+            }
+            int savedFormality = savedInstanceState.getInt("form_formality", -1);
+            if (savedFormality >= 0 && seekBarFormality != null && formalityLabel != null) {
+                seekBarFormality.setProgress(savedFormality);
+                formalityLabel.setText("Formality (1-10): " + (savedFormality + 1));
+            }
+            int savedWarmth = savedInstanceState.getInt("form_warmth", -1);
+            if (savedWarmth >= 0 && seekBarWarmth != null && warmthLabel != null) {
+                seekBarWarmth.setProgress(savedWarmth);
+                warmthLabel.setText("Warmth (1-10): " + (savedWarmth + 1));
+            }
+            if (cbWaterproof != null) {
+                cbWaterproof.setChecked(savedInstanceState.getBoolean("form_waterproof", cbWaterproof.isChecked()));
+            }
+        }
+    }
+
+    @Override
+    public void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt("editing_item_id", editingItemId);
+        outState.putBoolean("has_selected_new_image", hasSelectedNewImage);
+        if (existingImagePath != null) {
+            outState.putString("existing_image_path", existingImagePath);
+        }
+        if (photoUri != null) {
+            outState.putString("photo_uri", photoUri.toString());
+        }
+        if (capturedBitmap != null && isAdded()) {
+            try {
+                File tempFile = new File(requireContext().getCacheDir(), "rotation_temp_" + System.currentTimeMillis() + ".jpg");
+                FileOutputStream fos = new FileOutputStream(tempFile);
+                capturedBitmap.compress(Bitmap.CompressFormat.JPEG, 90, fos);
+                fos.flush();
+                fos.close();
+                rotationTempFilePath = tempFile.getAbsolutePath();
+                outState.putString("captured_bitmap_path", rotationTempFilePath);
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        }
+
+        // Form input state
+        if (userItemName != null) {
+            outState.putString("form_item_name", userItemName.getText().toString());
+        }
+        if (userColor != null) {
+            outState.putString("form_item_color", userColor.getText().toString());
+        }
+        if (userCategory != null) {
+            outState.putString("form_category", userCategory.getSelectedItem().toString());
+        }
+        if (userPattern != null) {
+            outState.putString("form_pattern", userPattern.getSelectedItem().toString());
+        }
+        if (seekBarFormality != null) {
+            outState.putInt("form_formality", seekBarFormality.getProgress());
+        }
+        if (seekBarWarmth != null) {
+            outState.putInt("form_warmth", seekBarWarmth.getProgress());
+        }
+        if (cbWaterproof != null) {
+            outState.putBoolean("form_waterproof", cbWaterproof.isChecked());
+        }
+    }
+
+    @Override
+    public void onDestroyView() {
+        super.onDestroyView();
+        isSubmitting = false;
+        if (rotationTempFilePath != null) {
+            File f = new File(rotationTempFilePath);
+            if (f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+            rotationTempFilePath = null;
+        }
+    }
+
+    private Button getActiveSubmitButton() {
+        View root = getView();
+        if (root != null) {
+            Button b = root.findViewById(R.id.btnAddToWardrobe);
+            if (b != null) return b;
+        }
+        return btnAddToWardrobe;
+    }
+
+    private void uploadImageToBackend(int itemId, Bitmap bitmap, int sessionId, Runnable onSuccess, Runnable onFailure) {
         if (bitmap == null) {
+            isSubmitting = false;
             onSuccess.run();
             return;
         }
+
+        String resetLabel = (editingItemId != -1) ? "Save Changes" : "Add to Wardrobe";
 
         try {
             File cacheFile = new File(requireContext().getCacheDir(), "upload_temp_" + System.currentTimeMillis() + ".jpg");
@@ -390,14 +602,39 @@ public class FragAddItem extends Fragment {
                     if (cacheFile.exists()) {
                         cacheFile.delete();
                     }
+                    if (!isAdded() || sessionId != saveSessionId) {
+                        isSubmitting = false;
+                        return;
+                    }
+                    if (ApiErrorHelper.handleUnauthorizedIfNeeded(FragAddItem.this, response)) {
+                        Button activeBtn = getActiveSubmitButton();
+                        if (activeBtn != null) {
+                            activeBtn.setEnabled(true);
+                            activeBtn.setText(resetLabel);
+                        }
+                        isSubmitting = false;
+                        return;
+                    }
+                    isSubmitting = false;
                     if (response.isSuccessful()) {
-                        if (isAdded() && getActivity() != null) {
+                        Button activeBtn = getActiveSubmitButton();
+                        if (activeBtn != null) {
+                            activeBtn.setEnabled(true);
+                            activeBtn.setText(resetLabel);
+                        }
+                        if (getActivity() != null) {
                             requireActivity().runOnUiThread(onSuccess);
                         }
                     } else {
-                        if (isAdded() && getActivity() != null) {
+                        if (getActivity() != null) {
                             requireActivity().runOnUiThread(() -> {
-                                Toast.makeText(getContext(), "Image upload failed: " + response.code(), Toast.LENGTH_SHORT).show();
+                                String errorMsg = ApiErrorHelper.parseErrorMessage(response, "Image upload failed");
+                                ApiErrorHelper.showToastSafe(FragAddItem.this, errorMsg);
+                                Button activeBtn = getActiveSubmitButton();
+                                if (activeBtn != null) {
+                                    activeBtn.setEnabled(true);
+                                    activeBtn.setText(resetLabel);
+                                }
                                 if (onFailure != null) onFailure.run();
                             });
                         }
@@ -409,9 +646,16 @@ public class FragAddItem extends Fragment {
                     if (cacheFile.exists()) {
                         cacheFile.delete();
                     }
-                    if (isAdded() && getActivity() != null) {
+                    isSubmitting = false;
+                    if (!isAdded() || sessionId != saveSessionId) return;
+                    if (getActivity() != null) {
                         requireActivity().runOnUiThread(() -> {
-                            Toast.makeText(getContext(), "Image upload network error: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                            ApiErrorHelper.showToastSafe(FragAddItem.this, ApiErrorHelper.getNetworkErrorMessage(t));
+                            Button activeBtn = getActiveSubmitButton();
+                            if (activeBtn != null) {
+                                activeBtn.setEnabled(true);
+                                activeBtn.setText(resetLabel);
+                            }
                             if (onFailure != null) onFailure.run();
                         });
                     }
@@ -419,7 +663,13 @@ public class FragAddItem extends Fragment {
             });
         } catch (Exception e) {
             e.printStackTrace();
-            Toast.makeText(getContext(), "Failed to prepare image for upload", Toast.LENGTH_SHORT).show();
+            isSubmitting = false;
+            ApiErrorHelper.showToastSafe(FragAddItem.this, "Failed to prepare image for upload");
+            Button activeBtn = getActiveSubmitButton();
+            if (activeBtn != null) {
+                activeBtn.setEnabled(true);
+                activeBtn.setText(resetLabel);
+            }
             if (onFailure != null) onFailure.run();
         }
     }
@@ -454,7 +704,7 @@ public class FragAddItem extends Fragment {
                 cameraLauncher.launch(takePictureIntent);
             } catch (Exception e) {
                 e.printStackTrace();
-                Toast.makeText(getContext(), "Unable to open camera", Toast.LENGTH_SHORT).show();
+                ApiErrorHelper.showToastSafe(FragAddItem.this, "Unable to open camera");
             }
         } else {
             requestPermissionLauncher.launch(Manifest.permission.CAMERA);
@@ -467,7 +717,7 @@ public class FragAddItem extends Fragment {
             galleryLauncher.launch(pickPhotoIntent);
         } catch (Exception e) {
             e.printStackTrace();
-            Toast.makeText(getContext(), "Unable to open gallery", Toast.LENGTH_SHORT).show();
+            ApiErrorHelper.showToastSafe(FragAddItem.this, "Unable to open gallery");
         }
     }
 }

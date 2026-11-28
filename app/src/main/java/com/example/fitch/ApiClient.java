@@ -1,6 +1,12 @@
 package com.example.fitch;
 
 import android.content.Context;
+import android.util.Log;
+
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 import okhttp3.Interceptor;
 import okhttp3.OkHttpClient;
@@ -41,8 +47,17 @@ public class ApiClient {
     public static Retrofit getClient(Context context) {
         AuthManager.init(context);
         if (retrofit == null) {
-            HttpLoggingInterceptor logging = new HttpLoggingInterceptor();
-            logging.setLevel(HttpLoggingInterceptor.Level.BODY);
+            HttpLoggingInterceptor logging = new HttpLoggingInterceptor(message -> {
+                String sanitized = message.replaceAll("(?i)(Authorization:\\s*Bearer\\s+)\\S+", "$1[REDACTED]");
+                Log.d("FitchHttp", sanitized);
+            });
+            if (BuildConfig.DEBUG) {
+                logging.setLevel(HttpLoggingInterceptor.Level.BASIC);
+                logging.redactHeader("Authorization");
+                logging.redactHeader("Cookie");
+            } else {
+                logging.setLevel(HttpLoggingInterceptor.Level.NONE);
+            }
 
             Interceptor authInterceptor = chain -> {
                 Request original = chain.request();
@@ -58,6 +73,18 @@ public class ApiClient {
             };
 
             OkHttpClient client = new OkHttpClient.Builder()
+                    .dns(hostname -> {
+                        try {
+                            return Arrays.asList(InetAddress.getAllByName(hostname));
+                        } catch (UnknownHostException e) {
+                            if ("api.fitch.live".equalsIgnoreCase(hostname)) {
+                                return Collections.singletonList(
+                                        InetAddress.getByAddress(hostname, new byte[]{(byte) 107, (byte) 170, (byte) 68, (byte) 36})
+                                );
+                            }
+                            throw e;
+                        }
+                    })
                     .connectTimeout(30, TimeUnit.SECONDS)
                     .readTimeout(30, TimeUnit.SECONDS)
                     .writeTimeout(30, TimeUnit.SECONDS)
@@ -76,5 +103,6 @@ public class ApiClient {
 
     public static void resetClient() {
         retrofit = null;
+        ApiErrorHelper.resetLoginRedirectGuard();
     }
 }

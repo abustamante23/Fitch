@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .auth import get_current_user, get_db
@@ -40,13 +41,19 @@ def create_outfit(
     if not item_ids:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="At least one clothing item is required")
 
-    items = db.query(ClothingItem).filter(ClothingItem.id.in_(item_ids)).all()
-    if len(items) != len(item_ids):
+    # Lock the caller's requested items (FOR KEY SHARE, ascending id) until commit or rollback.
+    # A concurrent DELETE /items/{id} holds FOR UPDATE on its item, so this waits for it and then
+    # no longer finds the deleted item: 404 instead of a foreign-key error (500) at insert time.
+    # KEY SHARE doesn't block other outfit creations, item updates or reads. SQLite has no row
+    # locks (the clause is omitted there) but allows only one writer at a time.
+    locked_ids = db.scalars(
+        select(ClothingItem.id)
+        .where(ClothingItem.id.in_(item_ids), ClothingItem.user_id == current_user.id)
+        .order_by(ClothingItem.id)
+        .with_for_update(read=True, key_share=True)
+    ).all()
+    if len(locked_ids) != len(item_ids):  # unknown, deleted, or another user's item
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="One or more items were not found")
-
-    for item in items:
-        if item.user_id != current_user.id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="One or more items were not found")
 
     outfit = Outfit(user_id=current_user.id, outfit_name=payload.outfit_name.strip())
     db.add(outfit)
@@ -69,8 +76,22 @@ def list_outfits(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    outfits = db.query(Outfit).filter(Outfit.user_id == current_user.id).order_by(Outfit.created_at.desc()).all()
-    return [serialize_outfit(outfit, db) for outfit in outfits]
+    # One statement, so the whole list comes from one consistent snapshot even while items are
+    # being deleted (the outer join keeps outfits without items).
+    rows = db.execute(
+        select(Outfit.id, Outfit.outfit_name, Outfit.created_at, OutfitItem.item_id)
+        .outerjoin(OutfitItem, OutfitItem.outfit_id == Outfit.id)
+        .where(Outfit.user_id == current_user.id)
+        .order_by(Outfit.created_at.desc(), Outfit.id.desc(), OutfitItem.display_order, OutfitItem.id)
+    ).all()
+    outfits = {}
+    for outfit_id, outfit_name, created_at, item_id in rows:
+        outfit = outfits.setdefault(
+            outfit_id, {"id": outfit_id, "outfit_name": outfit_name, "created_at": created_at, "item_ids": []}
+        )
+        if item_id is not None:
+            outfit["item_ids"].append(item_id)
+    return [OutfitRead(**outfit) for outfit in outfits.values()]
 
 
 @router.get("/{outfit_id}", response_model=OutfitDetailResponse)
@@ -79,27 +100,25 @@ def get_outfit_detail(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    outfit = db.query(Outfit).filter(Outfit.id == outfit_id, Outfit.user_id == current_user.id).first()
-    if not outfit:
+    # One statement for the outfit, its links and its items: item_ids and items come from the
+    # same rows of one snapshot, so they always agree, even while items are being deleted.
+    rows = db.execute(
+        select(Outfit.id, Outfit.outfit_name, Outfit.created_at, ClothingItem)
+        .outerjoin(OutfitItem, OutfitItem.outfit_id == Outfit.id)
+        .outerjoin(ClothingItem, ClothingItem.id == OutfitItem.item_id)
+        .where(Outfit.id == outfit_id, Outfit.user_id == current_user.id)
+        .order_by(OutfitItem.display_order, OutfitItem.id)
+    ).all()
+    if not rows:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Outfit not found")
 
-    outfit_items = (
-        db.query(OutfitItem)
-        .filter(OutfitItem.outfit_id == outfit.id)
-        .order_by(OutfitItem.display_order.asc())
-        .all()
-    )
-    item_ids = [entry.item_id for entry in outfit_items]
-    clothing_items = db.query(ClothingItem).filter(ClothingItem.id.in_(item_ids)).all()
-    item_map = {clothing_item.id: clothing_item for clothing_item in clothing_items}
-    ordered_items = [item_map[item_id] for item_id in item_ids if item_id in item_map]
-
+    items = [row.ClothingItem for row in rows if row.ClothingItem is not None]
     return OutfitDetailResponse(
-        id=outfit.id,
-        outfit_name=outfit.outfit_name,
-        item_ids=item_ids,
-        created_at=outfit.created_at,
-        items=ordered_items,
+        id=rows[0].id,
+        outfit_name=rows[0].outfit_name,
+        item_ids=[item.id for item in items],
+        created_at=rows[0].created_at,
+        items=items,
     )
 
 

@@ -2,6 +2,7 @@ import importlib
 import os
 import secrets
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -29,7 +30,7 @@ def client(monkeypatch, tmp_path):
     env = os.environ.copy()
     env["DATABASE_URL"] = db_url
     subprocess.run(
-        ["python", "-m", "alembic", "upgrade", "head"],
+        [sys.executable, "-m", "alembic", "upgrade", "head"],  # this interpreter, not whichever "python" is found first
         check=True,
         cwd=str(Path(__file__).resolve().parents[1]),
         env=env,

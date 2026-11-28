@@ -14,6 +14,7 @@ import importlib
 import os
 import secrets
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -44,7 +45,7 @@ def backend(name):
 
 def _run_alembic(url, *args):
     env = {**os.environ, "DATABASE_URL": url}
-    subprocess.run(["python", "-m", "alembic", *args], check=True, cwd=str(REPO_ROOT), env=env, capture_output=True)
+    subprocess.run([sys.executable, "-m", "alembic", *args], check=True, cwd=str(REPO_ROOT), env=env, capture_output=True)
 
 
 @pytest.fixture
@@ -673,10 +674,10 @@ def test_outfit_created_then_removed_before_response_returns_201_pg(pg_api):
     assert new_outfit(pg_api, headers, "New", [b]) > body["id"]
 
 
-def test_outfit_created_while_item_deletion_commits_fails_cleanly_pg(pg_api, monkeypatch):
-    """The item deletion commits first. POST /outfits passed its existence check before that, so
-    its insert then fails on the foreign key. This is the pre-existing behavior tracked in #15;
-    the test checks it neither deadlocks nor leaves a partial outfit."""
+def test_outfit_creation_waits_for_item_deletion_and_returns_404_pg(pg_api, monkeypatch):
+    """The item deletion holds its item (FOR UPDATE) and commits first. POST /outfits locks the
+    requested items (FOR KEY SHARE), so it waits, then no longer finds the deleted item: 404,
+    never the foreign-key 500 of #15, no deadlock and no partial outfit."""
     headers = login(pg_api, "owner@example.com")
     a, b = new_item(pg_api, headers, "A"), new_item(pg_api, headers, "B")
     gate = gate_after_outfit_cleanup(monkeypatch)
@@ -686,15 +687,154 @@ def test_outfit_created_while_item_deletion_commits_fails_cleanly_pg(pg_api, mon
     t2, r2 = run_in_thread(
         lambda: pg_api.post("/outfits", json={"outfit_name": "A and B", "item_ids": [b, a]}, headers=headers)
     )
-    wait_until_blocked_on_lock()  # the outfit link insert waits on the item row lock
+    wait_until_blocked_on_lock()  # the outfit creation waits for the deleted item's row lock
     gate.release.set()
 
     assert finish(t1, r1).status_code == 204
     created = finish(t2, r2)
-    # Pre-existing behavior (#15): an IntegrityError surfaces as 500. Never 201 with a deleted item.
-    assert created.status_code == 500, created.text
+    assert created.status_code == 404, created.text
+    assert created.json() == {"detail": "One or more items were not found"}
     state = db_state()
     assert state["outfits"] == {} and state["links"] == []
     assert set(state["items"]) == {b}
     # The API is unaffected afterwards.
     assert pg_api.post("/outfits", json={"outfit_name": "B", "item_ids": [b]}, headers=headers).status_code == 201
+
+
+# --------------------------------------------------------------------------- #
+# #15 phase 1: outfit creation locking and consistent saved-outfit reads
+# --------------------------------------------------------------------------- #
+
+
+def test_outfit_creation_ownership_order_and_no_partial_records(api):
+    headers = login(api, "owner@example.com")
+    other = login(api, "other@example.com")
+    a, b, c = (new_item(api, headers, name) for name in "ABC")
+    theirs = new_item(api, other, "Theirs")
+    before = db_state()
+
+    for item_ids in ([a, theirs], [theirs], [a, 999999]):
+        response = api.post("/outfits", json={"outfit_name": "Mixed", "item_ids": item_ids}, headers=headers)
+        assert response.status_code == 404, (item_ids, response.text)
+        assert response.json() == {"detail": "One or more items were not found"}
+    assert db_state() == before, "a rejected creation must not leave an outfit or links behind"
+
+    created = api.post("/outfits", json={"outfit_name": "Ordered", "item_ids": [c, a, b]}, headers=headers)
+    assert created.status_code == 201, created.text
+    outfit = created.json()["id"]
+    assert created.json()["item_ids"] == [c, a, b]
+    assert outfit_item_ids(api, headers, outfit) == [c, a, b]
+    assert [link for link in db_state()["links"] if link[0] == outfit] == sorted([(outfit, c, 0), (outfit, a, 1), (outfit, b, 2)])
+
+
+def test_concurrent_outfit_creations_sharing_items_both_succeed_pg(pg_api):
+    """FOR KEY SHARE locks don't conflict with each other: while one creation holds its item
+    locks (paused before commit), a second creation using some of the same items completes."""
+    headers = login(pg_api, "owner@example.com")
+    a, b, c = (new_item(pg_api, headers, name) for name in "ABC")
+    gate = gate_after_statement("INSERT INTO outfit_items")
+    try:
+        t1, r1 = run_in_thread(
+            lambda: pg_api.post("/outfits", json={"outfit_name": "First", "item_ids": [b, a]}, headers=headers)
+        )
+        gate.wait_reached()  # the first creation holds KEY SHARE on a and b, not yet committed
+        second = pg_api.post("/outfits", json={"outfit_name": "Second", "item_ids": [c, b]}, headers=headers)
+        assert second.status_code == 201, second.text  # completed while the first is still open
+        gate.release.set()
+        first = finish(t1, r1)
+    finally:
+        gate.release.set()
+        gate.remove()
+    assert first.status_code == 201, first.text
+    assert first.json()["item_ids"] == [b, a] and second.json()["item_ids"] == [c, b]
+    assert listed_outfits(pg_api, headers) == {first.json()["id"]: [b, a], second.json()["id"]: [c, b]}
+
+
+def test_overlapping_creations_and_deletion_finish_without_deadlock_pg(pg_api):
+    """A creation holding a and b, a deletion of b waiting for it, and a second creation of
+    [c, b] in reverse id order: everything finishes (bounded waits) with a consistent result."""
+    headers = login(pg_api, "owner@example.com")
+    a, b, c = (new_item(pg_api, headers, name) for name in "ABC")
+    gate = gate_after_statement("INSERT INTO outfit_items")
+    try:
+        t1, r1 = run_in_thread(
+            lambda: pg_api.post("/outfits", json={"outfit_name": "First", "item_ids": [a, b]}, headers=headers)
+        )
+        gate.wait_reached()
+        t2, r2 = run_in_thread(lambda: pg_api.delete(f"/items/{b}", headers=headers))
+        wait_until_blocked_on_lock()  # the deletion waits for the first creation's KEY SHARE on b
+        t3, r3 = run_in_thread(
+            lambda: pg_api.post("/outfits", json={"outfit_name": "Second", "item_ids": [c, b]}, headers=headers)
+        )
+        gate.release.set()
+        first, deleted, second = finish(t1, r1), finish(t2, r2), finish(t3, r3)
+    finally:
+        gate.release.set()
+        gate.remove()
+
+    assert first.status_code == 201 and deleted.status_code == 204, (first.text, deleted.text)
+    assert second.status_code in (201, 404), second.text  # either before or after the deletion; never 500
+    outfits = listed_outfits(pg_api, headers)
+    assert outfits[first.json()["id"]] == [a], "b was removed from the first outfit by the deletion"
+    if second.status_code == 201:
+        assert outfits[second.json()["id"]] == [c]
+    state = db_state()
+    assert all(item_id != b for _, item_id, _ in state["links"])
+    assert set(state["items"]) == {a, c}
+
+
+@pytest.mark.parametrize("delete_last_item", [False, True], ids=["one-of-two-items", "last-item"])
+def test_outfit_detail_is_one_snapshot_during_item_deletion_pg(pg_api, delete_last_item):
+    """The read is paused right after the statement that reads the outfit's links (in the old
+    code, the second of three queries), and an item deletion commits before it resumes. The
+    response must describe one state: before or after the deletion, never a mix."""
+    headers = login(pg_api, "owner@example.com")
+    a, b = new_item(pg_api, headers, "A"), new_item(pg_api, headers, "B")
+    outfit = new_outfit(pg_api, headers, "Look", [a] if delete_last_item else [a, b])
+    before = pg_api.get(f"/outfits/{outfit}", headers=headers).json()
+    gate = gate_after_statement("outfit_items.outfit_id")
+    try:
+        t1, r1 = run_in_thread(lambda: pg_api.get(f"/outfits/{outfit}", headers=headers))
+        gate.wait_reached()
+        deleted = pg_api.delete(f"/items/{a}", headers=headers)  # not blocked by the paused read
+        assert deleted.status_code == 204
+        gate.release.set()
+        read = finish(t1, r1)
+    finally:
+        gate.release.set()
+        gate.remove()
+
+    after = pg_api.get(f"/outfits/{outfit}", headers=headers)
+    valid = [before, after.json() if after.status_code == 200 else None]
+    assert read.status_code in (200, 404), read.text
+    body = read.json() if read.status_code == 200 else None
+    if body is not None:
+        assert body["item_ids"] == [item["id"] for item in body["items"]], f"mixed snapshot: {body}"
+    assert body in valid, f"neither the state before nor after the deletion: {body}"
+
+
+@pytest.mark.parametrize("delete_last_item", [False, True], ids=["one-of-two-items", "last-item"])
+def test_outfit_list_is_one_snapshot_during_item_deletion_pg(pg_api, delete_last_item):
+    """The list read is paused right after its first outfits statement (in the old code, before
+    one links query per outfit) while an item deletion commits. The list must match the state
+    before or after the deletion, never e.g. an outfit listed with no items."""
+    headers = login(pg_api, "owner@example.com")
+    a, b, c = (new_item(pg_api, headers, name) for name in "ABC")
+    target = new_outfit(pg_api, headers, "Target", [a] if delete_last_item else [a, b])
+    new_outfit(pg_api, headers, "Unrelated", [c])
+    before = pg_api.get("/outfits", headers=headers).json()
+    gate = gate_after_statement("FROM outfits")
+    try:
+        t1, r1 = run_in_thread(lambda: pg_api.get("/outfits", headers=headers))
+        gate.wait_reached()
+        assert pg_api.delete(f"/items/{a}", headers=headers).status_code == 204
+        gate.release.set()
+        read = finish(t1, r1)
+    finally:
+        gate.release.set()
+        gate.remove()
+
+    after = pg_api.get("/outfits", headers=headers).json()
+    assert read.status_code == 200, read.text
+    assert read.json() in (before, after), f"mixed snapshot: {read.json()}"
+    assert all(outfit["item_ids"] for outfit in read.json() if outfit["id"] == target), "outfit listed without items"

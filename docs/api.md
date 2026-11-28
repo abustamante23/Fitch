@@ -211,7 +211,18 @@ Both fields must be 8–128 characters.
 - **Ignored fields:** any other field, including `id`, `status`, `created_at`, `user_id` and `image_uri`. The Android app sends some of them.
 - **`status`** (`CLEAN` or `DIRTY`) only changes through the clean, dirty and laundry-reset endpoints. New items are `CLEAN`.
 - **Images** are added with [`POST /items/{item_id}/image`](#post-itemsitem_idimage), never through these fields.
-- **Old rows:** these rules apply to requests only. Items stored before the rules existed (e.g. category `top`) are returned unchanged and can be fixed with a valid `PUT`. Rows with a `NULL` in some columns currently can't be returned (see [Known limitations](#known-limitations)).
+- **Old rows:** these rules apply to requests only. Items stored before the rules existed (e.g. category `top`) are returned unchanged and can be fixed with a valid `PUT`.
+- **Old rows with missing values:** the database allows `NULL` in a few columns, and rows written before validation existed (or by direct SQL) can have them. Responses fill them in, and the stored row is never changed by reading it:
+
+  | Stored `NULL` in | Returned as | Why |
+  | --- | --- | --- |
+  | `pattern` | `"SOLID"` | the column and request default |
+  | `formality`, `warmth` | `5` | the column and request default |
+  | `waterproof` | `false` | the column and request default |
+  | `status` | **`null`** | the laundry status is unknown. Such an item is treated as **not clean**: it's excluded from outfit generation and from both `?status=` filters until marked clean, dirty or reset |
+  | `created_at` | **`null`** | the creation time is unknown and is never invented |
+
+  So `status` and `created_at` in item responses can be `null`. A `PUT` writes values for the editable fields, and clean, dirty and laundry reset set `status`. The generated-outfit response is unchanged.
 
 **Item response** (returned by the item endpoints, and inside `GET /outfits/{outfit_id}`):
 
@@ -488,11 +499,12 @@ Save an outfit, for example one returned by [outfit generation](#get-itemsoutfit
 - `404` `"One or more items were not found"`: an unknown id, or another user's item.
 - `422` empty name or empty `item_ids`.
 - `401`.
-- `500` in one rare concurrent case (see [Known limitations](#known-limitations)).
+
+The requested items are locked (`FOR KEY SHARE` on PostgreSQL) until the outfit is saved. An item deletion running at the same time either finishes first, and then this returns `404`, or waits until the outfit is saved. Other outfit creations using the same items aren't blocked.
 
 ### GET /outfits
 
-List the caller's saved outfits, newest first.
+List the caller's saved outfits, newest first. The list is read in one statement, so it always reflects one consistent state, even while items are being deleted.
 
 **Authentication:** required
 **Success:** `200`
@@ -505,7 +517,7 @@ List the caller's saved outfits, newest first.
 
 ### GET /outfits/{outfit_id}
 
-One saved outfit with its full item responses, in the saved order.
+One saved outfit with its full item responses, in the saved order. The outfit, its links and its items are read in one statement, so `item_ids` and `items` always match.
 
 **Authentication:** required
 **Success:** `200`
@@ -568,9 +580,12 @@ These cases are protected, and each one is tested in `tests/test_outfit_integrit
 | `PATCH /outfits/{outfit_id}` after an item deletion removed that outfit | Waits, then `404` |
 | Item deletion while `PATCH /outfits/{outfit_id}` holds the outfit | `PATCH` returns `200` with the outfit as committed; the deletion then removes the item and, if it's empty, the outfit |
 | `POST /outfits` commits, then an item deletion empties the new outfit | `POST` returns `201` with the outfit as committed; the deletion removes the new outfit |
-| Item deletion commits, then `POST /outfits` with that item | **Known limitation (#15):** `500` (foreign-key error) instead of `404`; nothing is saved |
+| Item deletion holds the item, then `POST /outfits` with that item | `POST` waits, then returns `404 "One or more items were not found"`; nothing is saved |
+| Two `POST /outfits` sharing items | Neither blocks the other; both `201` |
+| Overlapping outfit creations plus a deletion of a shared item | All finish without deadlock; the deleted item is removed from the saved outfits |
+| `GET /outfits` or `GET /outfits/{outfit_id}` while an item deletion commits | The response shows the state before or after the deletion, never a mix |
 
-Other combinations aren't specifically covered (see [Known limitations](#known-limitations)).
+Other combinations aren't specifically covered.
 
 ## Android integration
 
@@ -591,6 +606,7 @@ These are the contract details the Android app relies on. They're also in the FE
 - **"Regenerate Selected"** can't be supported faithfully, because the backend scores whole outfits. Disable it, or jump to the next recommendation that keeps the unselected items.
 - **Request a new list** after the wardrobe changes: items added, edited or deleted, marked clean or dirty, or a laundry reset.
 - **Identify top, bottom and shoes by position** in `items`/`item_ids` (0, 1, 2), not by `category`, which may be lowercase for older items.
+- **Item `status` and `created_at` can be `null`** for older rows. This is compatible with the current app: they're `String` fields in `ClothingItem`, and the app doesn't read them. `formality`, `warmth` and `waterproof` always have values, so the app's `int`/`boolean` fields never see `null`.
 - **Nullable fields:** `color_hex` (draw a swatch only when it isn't `null`; otherwise show `primary_color` as text), `pattern` and `image_uri`.
 - **Saving:** send the recommendation's `item_ids` unchanged to [`POST /outfits`](#post-outfits).
 - **Categories:** generation always uses one TOP, one BOTTOM and one SHOES item, and never OUTERWEAR. The "Included categories" checkboxes can't be honored, so remove them or replace them with an explanation.
@@ -665,9 +681,7 @@ There's no endpoint to delete a user account. The disposable account stays in th
 
 API behavior that's known and tracked. The full backend list is in the README ([Known limitations](../README.md#known-limitations)).
 
-- **`500` for some older items (#15):** items whose `pattern`, `formality`, `warmth`, `waterproof`, `status` or `created_at` is `NULL` in the database (rows written before validation existed, or by direct SQL) make `GET /items`, `GET /items/{item_id}` and `GET /outfits/{outfit_id}` return `500`. [Details](https://github.com/abustamante23/Fitch/issues/15#issuecomment-7205007365).
-- **`POST /outfits` racing an item deletion (#15):** if the deletion commits first, outfit creation returns `500` instead of `404`. Nothing is saved. [Details](https://github.com/abustamante23/Fitch/issues/15#issuecomment-7184391675).
-- **Saved-outfit reads during an item deletion (#15):** `GET /outfits` and `GET /outfits/{outfit_id}` can briefly see a mix of before and after, for example `item_ids` and `items` that don't match. [Details](https://github.com/abustamante23/Fitch/issues/15#issuecomment-7184934610).
+- **Nullable item fields:** `status` and `created_at` can be `null` for older rows (see [Item fields](#item-fields)).
 - **Generation:**
   - Recency has no effect (`last_worn_at` is never set).
   - OUTERWEAR, `warmth` and `waterproof` aren't used.

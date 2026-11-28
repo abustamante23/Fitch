@@ -99,7 +99,7 @@ Python 3.12, FastAPI, Uvicorn, SQLAlchemy 2, Pydantic 2, Alembic, PostgreSQL 16 
 | Running the full Docker stack | Docker Engine and the Docker Compose v2 plugin |
 | Running the PostgreSQL tests | A **disposable, empty** PostgreSQL 16 database (see [Tests](#tests)) |
 
-On Windows, use PowerShell or Git Bash. Where commands differ, both are shown. **Install Python from [python.org](https://www.python.org/downloads/windows/), not the Microsoft Store.** The test fixtures start `python -m alembic` in a subprocess, and with the Store build that subprocess runs outside the virtualenv, so every database test fails with `No module named alembic.__main__`.
+On Windows, use PowerShell or Git Bash. Where commands differ, both are shown. Both the [python.org](https://www.python.org/downloads/windows/) installer and the Microsoft Store build work, including for the test suite: test subprocesses use the same interpreter as the test run (`sys.executable`).
 
 ## Quickstart
 
@@ -442,7 +442,8 @@ The tests use temporary SQLite databases and image directories, and generate a r
 | `tests/test_items.py` | Item retrieval, validation, status filter, ownership, update, delete |
 | `tests/test_images.py`, `tests/test_image_cleanup.py` | Image upload, validation, storage, serving, concurrency, cleanup command |
 | `tests/test_outfit_generation.py` | Color resolution, scoring equivalence, ranking, generation API contract, legacy rows |
-| `tests/test_outfit_integrity.py` | Item deletion versus saved outfits, rollback, **PostgreSQL concurrency** |
+| `tests/test_outfit_integrity.py` | Item deletion versus saved outfits, rollback, outfit-creation locking, consistent outfit reads, **PostgreSQL concurrency** |
+| `tests/test_legacy_items.py` | Older rows with `NULL` columns: response defaults on every item endpoint, no writes on read, status filter and generation |
 | `tests/test_migrations.py` | Alembic head, models versus schema, data preserved on upgrade |
 | `tests/test_smoke_script.py` | `scripts/smoke_test.py` against a local server: passes on a correct API, **fails** on a wrong status or value expectation and on a cross-user leak, always cleans up, handles special characters in passwords |
 | `tests/test_docs.py` | `docs/api.md` and this README agree with the code: routes, status codes, authentication, example payloads, environment variables |
@@ -496,7 +497,7 @@ It has two jobs:
 
 | Job | Steps |
 | --- | --- |
-| **Test suite (SQLite + PostgreSQL 16)** | A throwaway PostgreSQL 16 service container, then: the PostgreSQL migration tests (exactly 7, none skipped); Alembic upgrade, check, downgrade and re-upgrade; the PostgreSQL outfit integrity and concurrency tests (exactly 16, none skipped); then the full suite |
+| **Test suite (SQLite + PostgreSQL 16)** | A throwaway PostgreSQL 16 service container, then: the PostgreSQL migration tests (exactly 7, none skipped); Alembic upgrade, check, downgrade and re-upgrade; the PostgreSQL outfit integrity and concurrency tests (exactly 23, none skipped); then the full suite |
 | **Docker image and Compose stack** | Builds the production image, then checks: the API refuses to start without the image volume; migrations run; `db` and `api` start (**never Caddy**); `/health`, image uploads and concurrent replacements work; images persist when containers are recreated |
 
 **Isolation:**
@@ -1190,13 +1191,16 @@ Record the date, commit and any corrections to this README. Until this is done, 
 
 Tracked limitations, with the issue that owns each one.
 
-**Release blockers in Issue 12 (#15):**
-1. **`POST /outfits` racing an item deletion** can return `500` (foreign-key error) when the deletion commits first. [Tracking comment](https://github.com/abustamante23/Fitch/issues/15#issuecomment-7184391675).
-2. **Saved-outfit reads during an item deletion** can show a mix of before and after (e.g. `item_ids` and `items` that don't match). [Tracking comment](https://github.com/abustamante23/Fitch/issues/15#issuecomment-7184934610).
-3. **Legacy `NULL` columns:**
-   - `pattern`, `formality`, `warmth`, `waterproof`, `status` and `created_at` allow `NULL` in the database but not in the item response schema, so such rows make `GET /items`, `GET /items/{item_id}` and `GET /outfits/{outfit_id}` return `500`.
-   - The fix should keep the Android response contract where practical. It shouldn't simply make every field optional, invent historical timestamps, or classify unknown laundry statuses without review.
-   - The read-only production check for such rows is part of #15. [Tracking comment](https://github.com/abustamante23/Fitch/issues/15#issuecomment-7205007365).
+**Still open in Issue 12 (#15), required before the production release:**
+1. **Disposable Docker rehearsal** of the release, backup, restore and rollback procedures (phase 2, `release-rehearsal.yml`). [Tracking comment](https://github.com/abustamante23/Fitch/issues/15#issuecomment-7230158060).
+2. **Production checks by the owner** (phase 3): the read-only `NULL`-column count, the actual database revision and pending migrations, resource headroom, the actual Cloud Firewall rules, backup readiness, and production performance measurements.
+3. **Android acceptance** with FE-01 (#19), FE-04 (#22) and FE-10 (#28) (phase 4).
+
+**Fixed in #15 phase 1** (no longer limitations):
+- `POST /outfits` racing an item deletion now returns `404`, not `500`: the requested items are locked `FOR KEY SHARE`.
+- `GET /outfits` and `GET /outfits/{outfit_id}` read everything in one statement, so they always show one consistent state.
+- Older rows with `NULL` columns are returned with defaults (`status` and `created_at` as `null`) instead of `500`. See [docs/api.md: Item fields](docs/api.md#item-fields).
+- The test suite works with the Microsoft Store Python on Windows.
 
 **Other limitations:**
 - **Generation time:** grows with clean tops × bottoms × shoes. Very large wardrobes take seconds, and production runs one API worker on one vCPU with about 2 GB of RAM.

@@ -47,6 +47,12 @@ class ClothingItemCreate(BaseModel):
         return value or None
 
 
+# Response values used when an older row has NULL in a column the database allows to be NULL.
+# They match the column and request defaults, and are applied to responses only: stored rows are
+# never changed by reading them. status and created_at have no safe default: they stay null.
+LEGACY_RESPONSE_DEFAULTS = {"pattern": "SOLID", "formality": 5, "warmth": 5, "waterproof": False}
+
+
 class ClothingItemRead(BaseModel):
     id: int
     user_id: Optional[int] = None
@@ -57,13 +63,21 @@ class ClothingItemRead(BaseModel):
     formality: int
     warmth: int
     waterproof: bool
-    status: str
+    # null for older rows with no stored status: the laundry status is unknown (not CLEAN), so
+    # such items are not used in outfit generation until marked clean or reset.
+    status: Optional[str] = None
     last_worn_at: Optional[datetime] = None
-    created_at: datetime
+    # null for older rows with no stored creation time; never invented.
+    created_at: Optional[datetime] = None
     image_uri: Optional[str] = None
     notes: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator(*LEGACY_RESPONSE_DEFAULTS, mode="before")
+    @classmethod
+    def _default_legacy_nulls(cls, value, info):
+        return LEGACY_RESPONSE_DEFAULTS[info.field_name] if value is None else value
 
 
 class ImageUploadResponse(BaseModel):

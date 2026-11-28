@@ -6,7 +6,7 @@
 
 This is a documentation-only change; no backend code, migrations or tests were modified.
 
-> **How to read this document:** sections 1–10 are the **original audit of November 16, 2026**. They describe the code at that time and use the issue numbering from before the backend issues were renumbered. The dated update notes below record what changed since. For the current state, start with the latest update (#14) and [Current status](#current-status-november-26-2026).
+> **How to read this document:** sections 1–10 are the **original audit of November 16, 2026**. They describe the code at that time and use the issue numbering from before the backend issues were renumbered. The dated update notes below record what changed since. For the current state, start with the latest update (#14) and [Current status](#current-status-november-28-2026).
 
 > **Update (November 24, 2026, issue #10):** image upload, storage, retrieval, replacement, deletion and cleanup are now implemented. `clothing_items.image_uri` was replaced by `image_key` (migration `20261124_0003`), and the API computes `image_uri`. This resolves D2 and the server side of D3. See README "Wardrobe images". Findings below are otherwise as of the audit date.
 
@@ -35,7 +35,15 @@ This is a documentation-only change; no backend code, migrations or tests were m
 > - **Secrets audit:** the git history was scanned with `detect-secrets` and a supplementary pattern check. The methodology, scope and tool limitations are recorded in the #14 pull request. No unresolved active credential exposures were identified.
 > - **Repository hygiene:** tracked `.gradle/`, `build/` and `local.properties` files are handed to [#38](https://github.com/abustamante23/Fitch/issues/38).
 
-## Current status (November 26, 2026)
+> **Update (November 28, 2026, issue #15, phase 1):** four defects fixed, with no database migration and no change to stored data.
+> - **Outfit-creation race:** `POST /outfits` now locks the requested items (`FOR KEY SHARE`, ascending id, only the caller's items) until commit. An item deletion committing first now gives `404`, not a foreign-key `500`; outfit creations sharing items don't block each other.
+> - **Consistent outfit reads:** `GET /outfits` and `GET /outfits/{outfit_id}` each read everything in one SQL statement, so a response reflects one snapshot and `item_ids` always match `items`.
+> - **Legacy `NULL` columns:** item responses default `pattern`, `formality`, `warmth` and `waterproof`, and return `null` for unknown `status` and `created_at` instead of failing with `500`. Reading never writes the defaults back. Compatible with the Android models.
+> - **Windows:** test subprocesses use `sys.executable`, so the suite also passes with the Microsoft Store Python.
+>
+> Tests: `tests/test_legacy_items.py` and new PostgreSQL concurrency tests in `tests/test_outfit_integrity.py` (CI now requires 23 PostgreSQL outfit tests). Phases 2–4 remain open, and #15 stays open until they're done.
+
+## Current status (November 28, 2026)
 
 | Area | Status |
 | --- | --- |
@@ -46,7 +54,7 @@ This is a documentation-only change; no backend code, migrations or tests were m
 | Outfit generation API | Complete (#11) |
 | Docker, Compose, Caddy configuration | Complete (#31) |
 | Documentation, CI on `main` | Complete with #14 (this update) |
-| End-to-end validation and release blockers | **Open: #15.** Known defects: the `POST /outfits` race returning `500`, inconsistent outfit reads during item deletion, `500` for legacy rows with `NULL` columns. Also open: the read-only production check for `NULL` columns, and measuring production performance and resource use on the 1-vCPU Droplet |
+| End-to-end validation and release blockers | **Open: #15.** Phase 1 (defect fixes) is in review: the `POST /outfits` race, consistent outfit reads, `NULL` legacy columns, the Windows test portability. Still to do: phase 2 (disposable Docker rehearsal, `release-rehearsal.yml`), phase 3 (production checks and release by the owner, including the read-only `NULL`-column count and performance measurements), phase 4 (Android acceptance with #19, #22, #28) |
 | Android integration | Open: FE-01 #19 (production base URL), FE-04 #22 (backend generation), FE-10 #28 (refresh after deletion) |
 | Repository hygiene | Open: #38 |
 | Production deployment | **Not yet updated.** Nobody has verified that production runs the latest reviewed `main`, and the next release is deferred until #15 is done and reviewed |

@@ -968,10 +968,12 @@ class Rehearsal:
             self.assert_cron_restored("after standalone backup")
             self.r5 = backup_dir
             self.modify_fixtures()
-            diff = verify_fixtures.differences(self.expected, self.snapshot())
-            for part in ("/db", "/images", "/api"):
-                self.check(any(d.startswith(part) for d in diff), f"fixture change not detected in {part}")
-            self.note(f"fixture changes detected: {len(diff)} differences")
+            changed = self.snapshot()
+            found = {}
+            for part in ("db", "images", "api"):  # each part on its own: differences() stops at 50 entries
+                found[part] = verify_fixtures.differences({part: self.expected[part]}, {part: changed[part]})
+                self.check(found[part], f"fixture change not detected in /{part}")
+            self.note("fixture changes detected: " + ", ".join(f"{p} {len(d)}" for p, d in found.items()))
 
         with self.step("Standalone restore steps 1-7"):
             self.new_release_dir()
@@ -1051,7 +1053,7 @@ class Rehearsal:
             # Evidence that restoration really began (rehearsal-only, disposable database): PostgreSQL
             # logs every DDL and COPY statement of new sessions of the fitch role while restore-db runs.
             self.runner.execute("ALTER ROLE fitch SET log_statement = 'mod'")
-            since = str(int(time.time()) - 1)
+            since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1))  # RFC 3339, as docker logs expects
             result = self.procedure("restore-db", expect_failure="pg_restore: error")
             self.runner.execute("ALTER ROLE fitch RESET log_statement")
             leftover = self.runner.rows("SELECT s.setconfig::text AS c FROM pg_db_role_setting s "

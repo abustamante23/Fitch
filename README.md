@@ -594,12 +594,11 @@ For a new Ubuntu 24.04 Droplet. **The existing production server is already set 
 
 A repeatable procedure for updating the existing production deployment. **Only deploy a reviewed commit on `main` whose CI run passed.**
 
-> **Verification status:** this procedure, the [backup and restore](#backup-and-restore) procedures and the rollback steps were written from the repository configuration (`compose.yaml`, `Dockerfile`, `Caddyfile`, `alembic/env.py`) and reviewed command by command. **None of them has been run against production, or end to end on a Docker host.** What has been executed:
-> - the bash blocks pass `bash -n` and ShellCheck;
-> - the PostgreSQL dump/restore options, the archive and consistency checks were run against a local PostgreSQL 17 (no Docker);
-> - the [production smoke test](#production-smoke-test) script was run against disposable local servers, never against `https://api.fitch.live`.
+> **Verification status:** this procedure, the [backup and restore](#backup-and-restore) procedures and the rollback steps have been **rehearsed end to end on a disposable Docker host**, exactly as written in this README, by `release-rehearsal.yml` ([Restoration rehearsal](#restoration-rehearsal)). The first passing run was in November 2026, for #15 phase 2 ([run 46227559445](https://github.com/abustamante23/Fitch/actions/runs/46227559445)). It covered a normal release, a release with a migration that had to be rolled back with a restore, a failing migration, a standalone backup and restore, and five deliberate failures. That rehearsal also found and corrected a defect: the blocks used to pass their script on standard input (see [How the procedures are run](#how-the-procedures-are-run)).
 >
-> **Rehearse the release, backup and restore end to end on a disposable Docker host first** (see [Restoration rehearsal](#restoration-rehearsal)). That rehearsal is a release prerequisite tracked in #15.
+> **Still unverified:** none of this has been run against production. Not rehearsed: Caddy, public HTTPS and certificates, an actual transfer off the Droplet, and the Droplet itself (its firewall, resources and performance). Those are #15 phase 3. The [production smoke test](#production-smoke-test) script has only been run against disposable servers, never against `https://api.fitch.live`.
+>
+> **Before every release, the rehearsal must have passed for the release commit.** It runs automatically on pull requests that change the backend, procedures or deployment files. Otherwise run it manually (see [Restoration rehearsal](#restoration-rehearsal)).
 
 ### How the procedures are run
 
@@ -869,7 +868,7 @@ Other ways to run it:
 
 The database holds the image keys and the `image_data` volume holds the files, so **a backup is only consistent if nothing writes to either while both are taken.** Back them up together, as one set, with all writers stopped, and restore them as one set. Matching checksums only show that files weren't corrupted or altered after the backup. They **don't** show that the database and images match: [Verify the backup](#verify-the-backup) checks that separately.
 
-> **Verification status:** these procedures haven't been run against production or end to end on a Docker host. See [Releasing an update](#releasing-an-update) for what was executed, and [Restoration rehearsal](#restoration-rehearsal) for the required rehearsal.
+> **Verification status:** these procedures have been rehearsed end to end on a disposable Docker host by `release-rehearsal.yml`, including deliberate failures, but **not run against production**. See [Releasing an update](#releasing-an-update) for what has and hasn't been verified, and [Restoration rehearsal](#restoration-rehearsal) for the rehearsal.
 
 Every backup contains personal data (emails, password hashes, photos) and the production secrets (`.env`). Keep it access-restricted and encrypted at rest.
 
@@ -1202,7 +1201,7 @@ docker compose up -d --no-build --wait --wait-timeout 180 api
 - on every pull request to `main` that changes the backend, migrations, Compose or Docker files, dependencies, `scripts/`, this README or `docs/api.md`;
 - manually, with `gh workflow run release-rehearsal.yml -f baseline_ref=<deployed commit> -f release_ref=<candidate>`. The workflow file must be on `main` for manual runs. **The two references must have the same Alembic head:** the ordinary release stage rehearses a release without migrations (migrations are rehearsed with the synthetic versions below). The baseline must also contain #15 phase 1, and the release must descend from it. Other selections are rejected before anything is deployed.
 
-Until a run passes for the release commit, treat these procedures as untested. Results are in the run's job summary, and in a sanitized artifact (`release-rehearsal-<run>`): procedure logs, backup manifests, negative-test results and performance figures. It never contains `.env` files, dumps, backups, password hashes or tokens.
+A run must pass for the release commit before that commit is released. Results are in the run's job summary, and in a sanitized artifact (`release-rehearsal-<run>`): procedure logs, backup manifests, negative-test results and performance figures. It never contains `.env` files, dumps, backups, password hashes or tokens.
 
 **What it runs**, with `scripts/rehearsal/rehearse.py`:
 
@@ -1268,9 +1267,10 @@ Otherwise the blocks run exactly as written: from a script file with `set -e` ad
 Tracked limitations, with the issue that owns each one.
 
 **Still open in Issue 12 (#15), required before the production release:**
-1. **Disposable Docker rehearsal** of the release, backup, restore and rollback procedures (phase 2, `release-rehearsal.yml`). [Tracking comment](https://github.com/abustamante23/Fitch/issues/15#issuecomment-7230158060).
-2. **Production checks by the owner** (phase 3): the read-only `NULL`-column count, the actual database revision and pending migrations, resource headroom, the actual Cloud Firewall rules, backup readiness, and production performance measurements.
-3. **Android acceptance** with FE-01 (#19), FE-04 (#22) and FE-10 (#28) (phase 4).
+1. **Production checks by the owner** (phase 3): the read-only `NULL`-column count, the actual database revision and pending migrations, resource headroom, the actual Cloud Firewall rules, backup readiness, Caddy and public HTTPS, and production performance measurements.
+2. **Android acceptance** with FE-01 (#19), FE-04 (#22) and FE-10 (#28) (phase 4).
+
+**Done in #15 phase 2:** the release, backup, restore and rollback procedures are rehearsed end to end on a disposable Docker host by `release-rehearsal.yml` ([first passing run](https://github.com/abustamante23/Fitch/actions/runs/46227559445)). See [Restoration rehearsal](#restoration-rehearsal).
 
 **Fixed in #15 phase 1** (no longer limitations):
 - `POST /outfits` racing an item deletion now returns `404`, not `500`: the requested items are locked `FOR KEY SHARE`.

@@ -610,7 +610,7 @@ All production procedures run on the Droplet, in the deployment checkout (the di
 cd ~/Fitch && RELEASE_DIR=~/fitch-releases/$(date -u +%Y%m%dT%H%M%SZ) && export RELEASE_DIR   && mkdir -p "$RELEASE_DIR" && chmod 700 "$RELEASE_DIR" && echo "$RELEASE_DIR"
 ```
 
-- **Fail-fast blocks:** multi-step blocks run as `bash -euo pipefail <<'EOF' … EOF`. They stop at the first failing command, or print `STOP: …` and exit when a check fails. **If a block stops, don't continue with the next step:** follow [What to do when something fails](#what-to-do-when-something-fails).
+- **Fail-fast blocks:** multi-step blocks run as `bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF' … EOF`. The script is handed to bash on file descriptor 3, and its commands get an empty standard input. **Don't shorten it to `bash <<'EOF'`:** then the script is bash's standard input, and `docker compose exec` or `docker compose run` inside it read the rest of the script as their own input, so the block silently stops part-way and still reports success (found by the [rehearsal](#restoration-rehearsal)). They stop at the first failing command, or print `STOP: …` and exit when a check fails. **If a block stops, don't continue with the next step:** follow [What to do when something fails](#what-to-do-when-something-fails).
 - **Same shell:** keep the same shell open for the whole release, because the blocks need `RELEASE_DIR`. If you lose it, `export RELEASE_DIR=` with the same directory again.
 
 ### Release steps
@@ -649,7 +649,7 @@ First run [Identify the running deployment](#identify-the-running-deployment), w
 
 <!-- rehearsal: release-keep-image -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
@@ -670,7 +670,7 @@ Still before maintenance. The running container keeps its image while the new on
 <!-- rehearsal: release-build -->
 ```bash
 export RELEASE_COMMIT=<full-approved-commit-sha>
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
@@ -709,7 +709,7 @@ Migrations run with the **new** image, while the old API is stopped:
 
 <!-- rehearsal: release-migrate -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
 docker compose run --rm --no-deps api alembic upgrade head 2>&1 | tee "$RELEASE_DIR/migrate.log"
@@ -722,7 +722,7 @@ EOF
 
 <!-- rehearsal: release-verify-db -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
@@ -783,7 +783,7 @@ A matching Alembic revision only says which migrations ran, not that every data 
 
 <!-- rehearsal: failed-migration-table-sizes -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 cd ~/Fitch
 NOW=$(docker compose exec -T db psql -U fitch -d fitch -Atc "SELECT 'count_users=' || count(*) FROM users
   UNION ALL SELECT 'count_clothing_items=' || count(*) FROM clothing_items
@@ -800,7 +800,7 @@ Switches the API back to the image recorded in step 2, using the configuration i
 
 <!-- rehearsal: rollback -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
@@ -879,7 +879,7 @@ Never assume names: read them from the running containers. This writes `$RELEASE
 
 <!-- rehearsal: identify -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 API=$(docker compose ps --all --quiet api)
@@ -948,7 +948,7 @@ Then check that nothing can write any more:
 
 <!-- rehearsal: stop-writers-check -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
@@ -982,7 +982,7 @@ The one backup procedure, used both on its own and in step 5 of a release. Requi
 
 <!-- rehearsal: coordinated-backup -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
@@ -1032,7 +1032,7 @@ Checks the files are intact and readable, and that the database and image archiv
 
 <!-- rehearsal: verify-backup -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
@@ -1083,7 +1083,7 @@ Restores the database and the images **from one backup set** into the running de
 <!-- rehearsal: restore-prepare -->
 ```bash
 export RESTORE_FROM=~/fitch-releases/<RELEASE>/backup      # the backup set to restore
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
@@ -1101,7 +1101,7 @@ EOF
 
 <!-- rehearsal: restore-db -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 docker compose exec -T db pg_restore --clean --if-exists --single-transaction --exit-on-error \
@@ -1119,7 +1119,7 @@ EOF
 
 <!-- rehearsal: restore-stage-images -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
@@ -1141,7 +1141,7 @@ EOF
 
 <!-- rehearsal: restore-replace-images -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"
@@ -1162,7 +1162,7 @@ File ownership and modes come from the archive (`--numeric-owner`, `-p`, `cp -a`
 
 <!-- rehearsal: restore-check-standalone -->
 ```bash
-bash -euo pipefail <<'EOF'
+bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'
 fail() { echo "STOP: $*" >&2; exit 1; }
 cd ~/Fitch
 source "$RELEASE_DIR/deployment.env"

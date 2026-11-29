@@ -312,6 +312,10 @@ def test_readme_rehearsal_markers_identify_valid_procedure_blocks():
         rendered = run_procedure.render(name, block, state)  # raises on unresolved placeholders
         check = subprocess.run([bash, "-n"], input=rendered, capture_output=True, text=True)
         assert check.returncode == 0, f"{name}: {check.stderr}"
+    # Multi-step blocks must not pass their script on standard input: `docker compose exec`/`run`
+    # inside would read the rest of the script and the block would stop silently with exit 0.
+    for line in re.findall(r"^\s*bash\b.*<<.*$", text, re.M):
+        assert "/dev/fd/3 < /dev/null 3<<'EOF'" in line, f"block script on standard input: {line.strip()}"
     # The Restoration rehearsal section documents every substitution the rehearsal makes.
     section = text[text.index("### Restoration rehearsal"):]
     section = section[: section.index("\n## ")]

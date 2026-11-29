@@ -167,7 +167,7 @@ def run(name, readme_text, env, state, capture=(), timeout=1800, secrets=(), cwd
         try:
             completed = subprocess.run(
                 [bash_executable(env), str(script_file)], cwd=cwd, env=env, capture_output=True, text=True,
-                timeout=timeout,
+                timeout=timeout, stdin=subprocess.DEVNULL,
             )
             code, output = completed.returncode, completed.stdout + completed.stderr
         except subprocess.TimeoutExpired as exc:

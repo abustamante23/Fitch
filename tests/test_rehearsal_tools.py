@@ -58,7 +58,25 @@ def test_readme_procedures_are_extracted():
     assert blocks["release-start"] == "docker compose up -d --no-build --wait --wait-timeout 180 api && docker compose ps\n"
     # The indented block inside a list item is returned without its indentation.
     assert blocks["backup-resume"] == 'docker compose start api\ncrontab "$RELEASE_DIR/crontab.before"\n'
-    assert blocks["rollback"].startswith("bash -euo pipefail <<'EOF'\n") and blocks["rollback"].endswith("EOF\n")
+    assert blocks["rollback"].startswith("bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'\n")
+    assert blocks["rollback"].endswith("EOF\n")
+
+
+STDIN_READER = "cat > /dev/null   # like docker compose exec -T / run, it reads its standard input"
+
+
+def test_a_script_on_standard_input_is_swallowed_by_a_command_reading_stdin(bash):
+    """The README defect found on the runner: the old block form stops silently and still exits 0."""
+    old = doc(("<!-- rehearsal: a -->", ["bash -euo pipefail <<'EOF'", "echo first", STDIN_READER, "echo second", "EOF"], 0))
+    result = run_procedure.run("a", old, dict(os.environ), {}, required=("a",))
+    assert result.ok and "first" in result.output and "second" not in result.output
+
+
+def test_the_readme_block_form_runs_every_command(bash):
+    new = doc(("<!-- rehearsal: a -->", ["bash -euo pipefail /dev/fd/3 < /dev/null 3<<'EOF'", "echo first", STDIN_READER,
+                                         "echo second", "false", "echo never", "EOF"], 0))
+    result = run_procedure.run("a", new, dict(os.environ), {}, required=("a",))
+    assert result.output.split() == ["first", "second"] and not result.ok, "every line runs, and errors still stop it"
 
 
 def test_extraction_accepts_a_valid_document():

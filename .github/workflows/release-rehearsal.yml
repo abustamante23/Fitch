@@ -1,0 +1,173 @@
+# Disposable end-to-end release rehearsal (#15 phase 2): runs the README's release, backup,
+# restore and rollback procedures on a throwaway GitHub-hosted runner.
+#
+# Isolation:
+# - Runs only on the GitHub-hosted runner, with read-only repository access and no repository
+#   secrets. Credentials are generated per run. Nothing connects to, or deploys to, production.
+# - The Compose project, its volumes and network are unique to the run. Caddy is never started.
+# - Synthetic release commits (N+2, N+2-broken) exist only in the runner's local clone.
+# - Only the sanitized files in rehearsal-results are uploaded. Never .env files, dumps or backups.
+# - Cleanup always runs, and only ever removes this run's disposable resources.
+#
+# The procedures come from the README of the release commit (N+1), copied into a fixed harness
+# directory before ~/Fitch switches between versions. See README "Restoration rehearsal".
+
+name: Release rehearsal
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release-rehearsal.yml
+      - scripts/**
+      - tests/test_rehearsal_tools.py
+      - tests/test_docs.py
+      - tests/test_smoke_script.py
+      - backend/**
+      - alembic/**
+      - alembic.ini
+      - README.md
+      - docs/api.md
+      - compose.yaml
+      - Caddyfile
+      - Dockerfile
+      - .dockerignore
+      - requirements.txt
+      - requirements-dev.txt
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: "N: the deployed baseline (branch, tag or full commit SHA); must contain #15 phase 1"
+        required: true
+        default: main
+      release_ref:
+        description: "N+1: the release candidate (branch, tag or full commit SHA); must descend from the baseline and have the same Alembic head"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a pull request cancels that PR's superseded rehearsal. Manual runs get their
+  # own group (the run id), so they're never cancelled and never cancel anything.
+  group: release-rehearsal-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rehearsal:
+    name: Disposable release rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PYTHONUNBUFFERED: "1"
+      COMPOSE_PROJECT_NAME: fitch-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+      # References are passed as data (environment variables), never interpolated into scripts.
+      # Pull requests: N is the PR base commit and N+1 the PR's test merge commit.
+      BASELINE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.baseline_ref }}
+      RELEASE_REF: ${{ github.event_name == 'pull_request' && github.sha || inputs.release_ref }}
+    steps:
+      - name: Run paths
+        # The runner context isn't available in job-level env, so the paths are set here.
+        run: |
+          {
+            echo "RESULTS=$RUNNER_TEMP/rehearsal-results"
+            echo "HARNESS=$RUNNER_TEMP/rehearsal-harness"
+            echo "WORK=$RUNNER_TEMP/rehearsal-work"
+            # What the rehearsal created (cleanup removes only that) and its private list of generated secrets.
+            echo "OWNERSHIP=$RUNNER_TEMP/rehearsal-ownership.json"
+            echo "SECRETS_FILE=$RUNNER_TEMP/rehearsal-secrets.json"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v5
+        with:
+          # N+1 is checked out: the harness is copied from it.
+          ref: ${{ github.event_name == 'pull_request' && github.sha || inputs.release_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Runner prerequisites
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # The docs/api.md walkthrough creates its test image with Pillow.
+          python -m pip install --disable-pip-version-check --quiet "Pillow==11.*"
+          command -v crontab > /dev/null || { sudo apt-get update -q && sudo apt-get install -yq cron; }
+          docker version --format 'Docker {{ .Server.Version }}'
+          docker compose version
+          docker pull --quiet postgres:16
+
+      - name: Fixed harness (candidate README, docs and scripts)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mkdir "$HARNESS"
+          git archive HEAD README.md docs/api.md scripts | tar -x -C "$HARNESS"
+          echo "harness from $(git rev-parse HEAD)"
+          chmod -R a-w "$HARNESS"
+
+      - name: Rehearse release, backup, restore and rollback
+        timeout-minutes: 75
+        env:
+          REHEARSAL_DISPOSABLE_HOST: "yes"
+        run: |
+          set -euo pipefail
+          python "$HARNESS/scripts/rehearsal/rehearse.py" run \
+            --harness "$HARNESS" --harness-commit "$(git rev-parse HEAD)" --workspace "$GITHUB_WORKSPACE" \
+            --results "$RESULTS" --work "$WORK" --project "$COMPOSE_PROJECT_NAME" \
+            --ownership "$OWNERSHIP" --secrets-file "$SECRETS_FILE" \
+            --baseline-ref "$BASELINE_REF" --release-ref "$RELEASE_REF"
+
+      - name: Verify artifact contents
+        id: scan
+        if: always()
+        run: |
+          set -euo pipefail
+          # Upload only if every result file is allowlisted and contains no generated secret, token,
+          # JWT, credential-bearing URL or password hash.
+          test -f "$HARNESS/scripts/rehearsal/rehearse.py" || { echo "no harness: nothing to upload" >&2; exit 1; }
+          python "$HARNESS/scripts/rehearsal/rehearse.py" scan-artifacts --results "$RESULTS" --secrets-file "$SECRETS_FILE"
+
+      - name: Job summary
+        if: always()
+        env:
+          SCAN: ${{ steps.scan.outcome }}
+        run: |
+          if [ "$SCAN" != success ]; then echo "Results withheld: the artifact scan didn't pass." >> "$GITHUB_STEP_SUMMARY"
+          elif [ -f "$RESULTS/summary.md" ]; then cat "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else echo "No rehearsal summary was written." >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Upload sanitized results
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          # Allowlist: sanitized summaries, procedure logs, backup manifests and measurements only.
+          path: |
+            ${{ runner.temp }}/rehearsal-results/summary.md
+            ${{ runner.temp }}/rehearsal-results/results.json
+            ${{ runner.temp }}/rehearsal-results/performance.json
+            ${{ runner.temp }}/rehearsal-results/diagnostics.log
+            ${{ runner.temp }}/rehearsal-results/procedures/*.log
+            ${{ runner.temp }}/rehearsal-results/procedures/*.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Clean up disposable resources
+        if: always()
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # Removes only what the ownership record says this run created: a pre-existing ~/Fitch,
+          # ~/fitch-releases, crontab or other project's resources are never touched.
+          if [ -f "$HARNESS/scripts/rehearsal/rehearse.py" ]; then
+            python "$HARNESS/scripts/rehearsal/rehearse.py" cleanup --ownership "$OWNERSHIP"
+          else
+            echo "no harness: the rehearsal never ran, so it created nothing"
+          fi
+          chmod -R u+w "$HARNESS" 2> /dev/null || true
+          rm -rf "$HARNESS" "$RESULTS"
+          rm -f "$OWNERSHIP"

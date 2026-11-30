@@ -208,7 +208,7 @@ def configured_variables():
     names = set()
     python_files = [*ROOT.joinpath("backend").glob("*.py"), ROOT / "alembic" / "env.py",
                     *ROOT.joinpath("tests").glob("*.py"), *ROOT.joinpath(".github", "scripts").glob("*.py"),
-                    *ROOT.joinpath("scripts").glob("*.py")]
+                    *ROOT.joinpath("scripts").rglob("*.py")]
     read = re.compile(r"""(?:getenv|environ\.get|env\.get)\(\s*["']([A-Z][A-Z0-9_]+)["']|environ\[\s*["']([A-Z][A-Z0-9_]+)["']\s*\]""")
     for path in python_files:
         if path.name == "test_docs.py":
@@ -282,3 +282,44 @@ def test_previously_shared_readme_anchors_still_exist():
                    "jwt-secret-configuration", "backup-and-restore", "how-images-are-stored",
                    "migration-20261124_0003-and-data-loss"):
         assert anchor in readme, anchor
+
+
+# --------------------------------------------------------------------------- #
+# Release rehearsal markers (#15 phase 2)
+# --------------------------------------------------------------------------- #
+
+
+def test_readme_rehearsal_markers_identify_valid_procedure_blocks():
+    """Every procedure the release rehearsal runs is marked exactly once, in order, on a bash block."""
+    import shutil
+    import subprocess
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts" / "rehearsal"))
+    import run_procedure
+
+    text = README.read_text(encoding="utf-8")
+    blocks = run_procedure.find_blocks(text)  # raises on missing, duplicate, unknown or malformed markers
+    assert list(blocks) == list(run_procedure.REQUIRED_MARKERS), "markers out of README order"
+    for name in run_procedure.REQUIRED_MARKERS:
+        assert text.count(f"<!-- rehearsal: {name} -->") == 1, name
+    assert set(run_procedure.SUBSTITUTIONS) <= set(run_procedure.REQUIRED_MARKERS)
+    state = {"RELEASE_COMMIT": "0" * 40, "BASE_URL": "http://127.0.0.1:8000", "RELEASE_NAME": "20260101T000000Z",
+             "RESTORE_RELEASE_NAME": "20260101T000000Z"}
+    bash = shutil.which("bash")
+    assert bash, "bash is needed to syntax-check the procedures"
+    for name, block in blocks.items():
+        rendered = run_procedure.render(name, block, state)  # raises on unresolved placeholders
+        check = subprocess.run([bash, "-n"], input=rendered, capture_output=True, text=True)
+        assert check.returncode == 0, f"{name}: {check.stderr}"
+    # Multi-step blocks must not pass their script on standard input: `docker compose exec`/`run`
+    # inside would read the rest of the script and the block would stop silently with exit 0.
+    for line in re.findall(r"^\s*bash\b.*<<.*$", text, re.M):
+        assert "/dev/fd/3 < /dev/null 3<<'EOF'" in line, f"block script on standard input: {line.strip()}"
+    # The Restoration rehearsal section documents every substitution the rehearsal makes.
+    section = text[text.index("### Restoration rehearsal"):]
+    section = section[: section.index("\n## ")]
+    for name, pairs in run_procedure.SUBSTITUTIONS.items():
+        assert f"`{name}`" in section, f"substitution for {name} isn't documented"
+        for old, _ in pairs:
+            assert f"`{old}`" in section, f"substitution target {old!r} isn't documented"

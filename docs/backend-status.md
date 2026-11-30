@@ -28,7 +28,7 @@ This is a documentation-only change; no backend code, migrations or tests were m
 >   - **Restore:** transactional `pg_restore`, with images staged and verified before replacing the live volume.
 >   - **Identification:** running images and volumes are read from the running containers, and the rollback image is tagged and checked.
 >
->   **None of these has been executed against production, or end to end on a Docker host.** The PostgreSQL dump and restore options and the archive consistency checks were rehearsed against a local PostgreSQL 17 without Docker. A disposable end-to-end rehearsal is a release prerequisite under #15.
+>   **None of these has been executed against production.** Since #15 phase 2 they're rehearsed end to end on a disposable Docker host by `release-rehearsal.yml` ([first passing run](https://github.com/abustamante23/Fitch/actions/runs/46227559445)); see the phase 2 update below.
 > - **Smoke test:** `scripts/smoke_test.py` (standard library only) asserts exact statuses and data and cleans up after itself. `tests/test_smoke_script.py` runs it against a local server, including deliberately wrong expectations that must fail.
 > - **Production server**, verified by the project owner over SSH: Ubuntu 24.04.5 LTS, 1 vCPU, about 2 GB RAM (1.9 GiB), **no swap**, 48 GB disk (4 GB used and 1.4 GiB memory available at inspection), Docker Engine 29.10.0, Docker Compose v5.8.0, DigitalOcean Cloud Firewall (UFW inactive). The individual Cloud Firewall rules weren't inventoried.
 > - **Production empty-outfit check (inherited from #12): complete.** The project owner ran the read-only query (`BEGIN READ ONLY; SELECT count(*) … WHERE NOT EXISTS (… outfit_items …); COMMIT;`) against the production database `fitch`. Result: **0 empty saved outfits**. No data was changed, and no cleanup or data migration is needed.
@@ -43,6 +43,8 @@ This is a documentation-only change; no backend code, migrations or tests were m
 >
 > Tests: `tests/test_legacy_items.py` and new PostgreSQL concurrency tests in `tests/test_outfit_integrity.py` (CI now requires 23 PostgreSQL outfit tests). Phases 2–4 remain open, and #15 stays open until they're done.
 
+> **Update (issue #15, phase 2):** `.github/workflows/release-rehearsal.yml` rehearses the README's release, backup, restore and rollback procedures end to end on a disposable GitHub runner, never on production. The procedures are extracted from the README by `<!-- rehearsal: … -->` markers, with five documented substitutions. It covers a normal release, a schema-changing release refused by the rollback checks and recovered by restore and rollback, a failing migration rolled back without restore, a standalone backup and restore, persistence across container restart, removal and recreation, three further negative recovery tests (checksum mismatch, corrupted dump, missing image), full database and image-volume comparisons at every backup and restore boundary, an end-to-end API check and a benchmark on a 1-CPU, 2-GiB container. Details: README "Restoration rehearsal". Release step 3 no longer stops when the new image is identical to the running one (a configuration-only release). The rehearsal found and corrected one defect in the procedures: multi-step blocks passed their script on standard input, so `docker compose exec`/`run` inside them could swallow the rest of a block, which then stopped silently with exit status 0. First passing run: [run 46227559445](https://github.com/abustamante23/Fitch/actions/runs/46227559445). The rehearsal must pass for each release commit. Caddy, public HTTPS, a real off-Droplet transfer and production measurements remain for phase 3.
+
 ## Current status (November 28, 2026)
 
 | Area | Status |
@@ -54,7 +56,7 @@ This is a documentation-only change; no backend code, migrations or tests were m
 | Outfit generation API | Complete (#11) |
 | Docker, Compose, Caddy configuration | Complete (#31) |
 | Documentation, CI on `main` | Complete with #14 (this update) |
-| End-to-end validation and release blockers | **Open: #15.** Phase 1 (defect fixes) is in review: the `POST /outfits` race, consistent outfit reads, `NULL` legacy columns, the Windows test portability. Still to do: phase 2 (disposable Docker rehearsal, `release-rehearsal.yml`), phase 3 (production checks and release by the owner, including the read-only `NULL`-column count and performance measurements), phase 4 (Android acceptance with #19, #22, #28) |
+| End-to-end validation and release blockers | **Open: #15.** Phase 1 (defect fixes: the `POST /outfits` race, consistent outfit reads, `NULL` legacy columns, the Windows test portability) is merged. Phase 2 (disposable Docker rehearsal, `release-rehearsal.yml`) passes end to end and is in review. Still to do: phase 3 (production checks and release by the owner, including the read-only `NULL`-column count and performance measurements), phase 4 (Android acceptance with #19, #22, #28) |
 | Android integration | Open: FE-01 #19 (production base URL), FE-04 #22 (backend generation), FE-10 #28 (refresh after deletion) |
 | Repository hygiene | Open: #38 |
 | Production deployment | **Not yet updated.** Nobody has verified that production runs the latest reviewed `main`, and the next release is deferred until #15 is done and reviewed |

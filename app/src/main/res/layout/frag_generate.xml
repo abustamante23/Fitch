@@ -8,6 +8,7 @@
     android:padding="24dp">
 
     <LinearLayout
+        android:id="@+id/fragGenerateInputRoot"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_horizontal"
@@ -80,7 +81,7 @@
                     android:id="@+id/tvAvailableItems"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Items available"
+                    android:text="Clean items available"
                     android:textColor="#666666"
                     android:textSize="12sp" />
 
@@ -91,7 +92,7 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="32dp"
+            android:layout_marginBottom="24dp"
             android:orientation="vertical">
 
             <TextView
@@ -103,7 +104,6 @@
                 android:textSize="16sp"
                 android:textStyle="bold" />
 
-            <!-- Checkboxes for all 4 categories -->
             <CheckBox
                 android:id="@+id/cbTop"
                 android:layout_width="match_parent"
@@ -138,11 +138,22 @@
                 android:id="@+id/cbOuterwear"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:alpha="0.5"
                 android:buttonTint="#2E7D32"
-                android:checked="true"
-                android:text="Outerwear"
+                android:checked="false"
+                android:enabled="false"
+                android:text="Outerwear (not scored)"
                 android:textColor="#333333"
                 android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/tvGenerateStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:textColor="#B00020"
+                android:textSize="13sp"
+                android:visibility="gone" />
 
         </LinearLayout>
 
@@ -161,7 +172,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Uses only your saved wardrobe items"
+            android:text="Uses scored combinations from your clean items"
             android:textColor="#888888"
             android:textSize="12sp" />
 

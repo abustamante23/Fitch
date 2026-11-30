@@ -112,6 +112,33 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/horizontalScrollView" />
 
+    <!-- Loading Indicator -->
+    <ProgressBar
+        android:id="@+id/progressWardrobe"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:indeterminateTint="#2E7D32"
+        android:visibility="gone"
+        app:layout_constraintBottom_toBottomOf="@id/recyclerViewWardrobe"
+        app:layout_constraintEnd_toEndOf="@id/recyclerViewWardrobe"
+        app:layout_constraintStart_toStartOf="@id/recyclerViewWardrobe"
+        app:layout_constraintTop_toTopOf="@id/recyclerViewWardrobe" />
+
+    <!-- Empty / Error State Message -->
+    <TextView
+        android:id="@+id/tvWardrobeEmptyOrError"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="24dp"
+        android:gravity="center"
+        android:textColor="#666666"
+        android:textSize="15sp"
+        android:visibility="gone"
+        app:layout_constraintBottom_toBottomOf="@id/recyclerViewWardrobe"
+        app:layout_constraintEnd_toEndOf="@id/recyclerViewWardrobe"
+        app:layout_constraintStart_toStartOf="@id/recyclerViewWardrobe"
+        app:layout_constraintTop_toTopOf="@id/recyclerViewWardrobe" />
+
     <com.google.android.material.floatingactionbutton.FloatingActionButton
         android:id="@+id/addItem"
         android:layout_width="wrap_content"

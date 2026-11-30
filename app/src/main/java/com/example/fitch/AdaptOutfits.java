@@ -17,6 +17,7 @@ import java.util.Map;
 public class AdaptOutfits extends RecyclerView.Adapter<AdaptOutfits.ViewHolder> {
 
     public interface OnOutfitListener {
+        void onOutfitClick(OutfitRead outfit);
         void onDeleteClick(OutfitRead outfit);
     }
 
@@ -47,26 +48,8 @@ public class AdaptOutfits extends RecyclerView.Adapter<AdaptOutfits.ViewHolder> 
     public void onBindViewHolder(@NonNull ViewHolder holder, int position) {
         OutfitRead outfit = outfitList.get(position);
         holder.tvOutfitName.setText(outfit.getOutfitName());
-        
-        String dateStr = outfit.getCreatedAt();
-        if (dateStr != null && !dateStr.isEmpty()) {
-            try {
-                if (dateStr.contains("T")) {
-                    String[] parts = dateStr.split("T")[0].split("-");
-                    if (parts.length == 3) {
-                        int year = Integer.parseInt(parts[0]);
-                        int month = Integer.parseInt(parts[1]);
-                        int day = Integer.parseInt(parts[2]);
-                        SimpleDateFormat sdf = new SimpleDateFormat("MMM dd, yyyy", Locale.getDefault());
-                        Calendar cal = Calendar.getInstance();
-                        cal.set(year, month - 1, day);
-                        dateStr = sdf.format(cal.getTime());
-                    }
-                }
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-        }
+
+        String dateStr = formatOutfitDate(outfit.getCreatedAt());
         holder.tvOutfitDate.setText("Created: " + dateStr);
 
         StringBuilder itemsDesc = new StringBuilder("Items: ");
@@ -87,6 +70,12 @@ public class AdaptOutfits extends RecyclerView.Adapter<AdaptOutfits.ViewHolder> 
         }
         holder.tvOutfitItems.setText(itemsDesc.toString());
 
+        holder.itemView.setOnClickListener(v -> {
+            if (listener != null) {
+                listener.onOutfitClick(outfit);
+            }
+        });
+
         holder.btnDeleteOutfit.setOnClickListener(v -> {
             if (listener != null) {
                 listener.onDeleteClick(outfit);
@@ -97,6 +86,27 @@ public class AdaptOutfits extends RecyclerView.Adapter<AdaptOutfits.ViewHolder> 
     @Override
     public int getItemCount() {
         return outfitList.size();
+    }
+
+    public static String formatOutfitDate(String rawDate) {
+        if (rawDate == null || rawDate.isEmpty()) return "";
+        try {
+            if (rawDate.contains("T")) {
+                String[] parts = rawDate.split("T")[0].split("-");
+                if (parts.length == 3) {
+                    int year = Integer.parseInt(parts[0]);
+                    int month = Integer.parseInt(parts[1]);
+                    int day = Integer.parseInt(parts[2]);
+                    SimpleDateFormat sdf = new SimpleDateFormat("MMM dd, yyyy", Locale.getDefault());
+                    Calendar cal = Calendar.getInstance();
+                    cal.set(year, month - 1, day);
+                    return sdf.format(cal.getTime());
+                }
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+        return rawDate;
     }
 
     public static class ViewHolder extends RecyclerView.ViewHolder {

@@ -1,12 +1,16 @@
 package com.example.fitch;
 
 import java.util.List;
+
+import okhttp3.MultipartBody;
 import retrofit2.Call;
 import retrofit2.http.Body;
 import retrofit2.http.DELETE;
 import retrofit2.http.GET;
+import retrofit2.http.Multipart;
 import retrofit2.http.POST;
 import retrofit2.http.PUT;
+import retrofit2.http.Part;
 import retrofit2.http.Path;
 import retrofit2.http.Query;
 
@@ -26,6 +30,9 @@ public interface ApiService {
     @GET("outfits")
     Call<List<OutfitRead>> getOutfits();
 
+    @GET("items/outfits")
+    Call<List<OutfitRecommendation>> getOutfitRecommendations();
+
     @POST("outfits")
     Call<OutfitRead> createOutfit(@Body OutfitCreate body);
 
@@ -40,4 +47,14 @@ public interface ApiService {
 
     @DELETE("items/{id}")
     Call<Void> deleteItem(@Path("id") int itemId);
+
+    @Multipart
+    @POST("items/{id}/image")
+    Call<ImageUploadResponse> uploadItemImage(
+            @Path("id") int itemId,
+            @Part MultipartBody.Part file
+    );
+
+    @DELETE("items/{id}/image")
+    Call<Void> deleteItemImage(@Path("id") int itemId);
 }

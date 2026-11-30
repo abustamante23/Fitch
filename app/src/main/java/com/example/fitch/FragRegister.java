@@ -14,6 +14,7 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
+import androidx.navigation.NavOptions;
 import androidx.navigation.Navigation;
 
 import com.google.android.material.textfield.TextInputLayout;
@@ -124,53 +125,75 @@ public class FragRegister extends Fragment {
         UserCreate userCreate = new UserCreate(email, displayName, password);
         ApiService apiService = ApiClient.getClient(getContext()).create(ApiService.class);
 
+        btnRegister.setEnabled(false);
+        btnRegister.setText("Registering...");
+
         apiService.register(userCreate).enqueue(new Callback<UserPublic>() {
             @Override
             public void onResponse(Call<UserPublic> call, Response<UserPublic> response) {
+                if (ApiErrorHelper.handleUnauthorizedIfNeeded(FragRegister.this, response)) {
+                    btnRegister.setEnabled(true);
+                    btnRegister.setText("Register");
+                    return;
+                }
                 if (response.isSuccessful() && response.body() != null) {
-                    Toast.makeText(getContext(), "Registration successful! Logging in...", Toast.LENGTH_SHORT).show();
+                    ApiErrorHelper.showToastSafe(FragRegister.this, "Registration successful! Logging in...");
                     // Auto-login after registration
                     UserLogin userLogin = new UserLogin(email, password);
                     apiService.login(userLogin).enqueue(new Callback<TokenResponse>() {
                         @Override
                         public void onResponse(Call<TokenResponse> loginCall, Response<TokenResponse> loginResponse) {
+                            if (ApiErrorHelper.handleUnauthorizedIfNeeded(FragRegister.this, loginResponse)) {
+                                btnRegister.setEnabled(true);
+                                btnRegister.setText("Register");
+                                return;
+                            }
                             if (loginResponse.isSuccessful() && loginResponse.body() != null) {
                                 AuthManager.saveToken(getContext(), loginResponse.body().getAccessToken());
-                                if (isAdded() && getView() != null) {
-                                    Navigation.findNavController(getView()).navigate(R.id.navigation_wardrobe);
+                                if (ApiErrorHelper.isFragmentAlive(FragRegister.this) && getView() != null) {
+                                    NavOptions navOptions = new NavOptions.Builder()
+                                            .setPopUpTo(R.id.nav_graph, true)
+                                            .build();
+                                    Navigation.findNavController(getView()).navigate(R.id.navigation_wardrobe, null, navOptions);
                                 }
                             } else {
-                                if (isAdded() && getView() != null) {
-                                    Navigation.findNavController(getView()).navigate(R.id.navigation_login);
-                                }
+                                String loginError = ApiErrorHelper.parseErrorMessage(loginResponse, "Login failed");
+                                ApiErrorHelper.runOnMainIfAlive(FragRegister.this, () -> {
+                                    tilEmail.setError(loginError);
+                                    etEmail.requestFocus();
+                                    btnRegister.setEnabled(true);
+                                    btnRegister.setText("Register");
+                                });
                             }
                         }
 
                         @Override
                         public void onFailure(Call<TokenResponse> loginCall, Throwable t) {
-                            if (isAdded() && getView() != null) {
-                                Navigation.findNavController(getView()).navigate(R.id.navigation_login);
-                            }
+                            ApiErrorHelper.runOnMainIfAlive(FragRegister.this, () -> {
+                                ApiErrorHelper.showToastSafe(FragRegister.this, ApiErrorHelper.getNetworkErrorMessage(t));
+                                btnRegister.setEnabled(true);
+                                btnRegister.setText("Register");
+                            });
                         }
                     });
                 } else {
-                    String errorMsg = "Registration failed";
-                    try {
-                        if (response.errorBody() != null) {
-                            errorMsg = response.errorBody().string();
-                        }
-                    } catch (Exception e) {
-                        e.printStackTrace();
-                    }
-                    tilEmail.setError(errorMsg);
-                    etEmail.requestFocus();
+                    String errorMsg = ApiErrorHelper.parseErrorMessage(response, "Registration failed");
+                    ApiErrorHelper.runOnMainIfAlive(FragRegister.this, () -> {
+                        tilEmail.setError(errorMsg);
+                        etEmail.requestFocus();
+                        btnRegister.setEnabled(true);
+                        btnRegister.setText("Register");
+                    });
                 }
             }
 
             @Override
             public void onFailure(Call<UserPublic> call, Throwable t) {
-                t.printStackTrace();
-                Toast.makeText(getContext(), "Network error: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                ApiErrorHelper.runOnMainIfAlive(FragRegister.this, () -> {
+                    ApiErrorHelper.showToastSafe(FragRegister.this, ApiErrorHelper.getNetworkErrorMessage(t));
+                    btnRegister.setEnabled(true);
+                    btnRegister.setText("Register");
+                });
             }
         });
     }

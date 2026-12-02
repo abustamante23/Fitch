@@ -1,5 +1,7 @@
 # Fitch Backend Status
 
+> **Historical record.** This document is the original backend audit of November 16, 2026 plus dated update notes, kept as a development record. For current setup, configuration and operations, see the [README](../README.md); for the endpoints, see [api.md](api.md).
+
 **Issue:** #4 — Issue 01: Audit Existing Backend and Identify Missing Functionality
 **Audit date:** November 16, 2026
 **Code audited:** `main` at `8a05cfe`. The `updateBackend` branch's 2 unmerged commits (`4d4ebd1`, `d4ba771`) touch DB config, models and schemas, but the same functionality is already on `main` (e.g. `backend/db.py` reads `DATABASE_URL` from the environment). There is no backend code anywhere other than `main`.
@@ -42,6 +44,8 @@ This is a documentation-only change; no backend code, migrations or tests were m
 > - **Windows:** test subprocesses use `sys.executable`, so the suite also passes with the Microsoft Store Python.
 >
 > Tests: `tests/test_legacy_items.py` and new PostgreSQL concurrency tests in `tests/test_outfit_integrity.py` (CI now requires 23 PostgreSQL outfit tests). Phases 2–4 remain open, and #15 stays open until they're done.
+
+> **Update (December 1, 2026, final scope cleanup):** part of finding D13 is resolved: the stray `backend/_init_.py`, the duplicate `get_db` in `backend/routes_items.py` and the unused `score_outfit_detailed` helper were removed. Scoring results are unchanged. The README's release, backup and restore procedures were condensed.
 
 ## Current status (November 28, 2026)
 

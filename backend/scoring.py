@@ -1,9 +1,9 @@
 """
 Outfit scoring system with color harmony, pattern, formality, and recency analysis.
 """
-from typing import Tuple, List, Dict, Optional
+from typing import Tuple, Optional
 import colorsys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from functools import lru_cache
 
 # ==============================================================================
@@ -128,8 +128,8 @@ def score_color_harmony(top_hex: str, bottom_hex: str, shoes_hex: str) -> float:
     if len(non_neutral_items) >= 2:
         for i in range(len(non_neutral_items)):
             for j in range(i + 1, len(non_neutral_items)):
-                name1, h1, s1 = non_neutral_items[i]
-                name2, h2, s2 = non_neutral_items[j]
+                _, h1, s1 = non_neutral_items[i]
+                _, h2, s2 = non_neutral_items[j]
                 d = hue_distance(h1, h2)
                 
                 # Analogous: within ~35°
@@ -160,7 +160,7 @@ def score_pattern_harmony(top_pattern: str, bottom_pattern: str, shoe_pattern: s
     Score pattern harmony based on loudness and count.
     
     Loud patterns: PLAID, STRIPES, GEOMETRIC, FLORAL, GRAPHIC
-    Quiet patterns: SOLID, DOTTED, SUBTLE
+    Every other non-SOLID pattern (DOTTED, SUBTLE, HERRINGBONE) counts as quiet.
     
     Scoring:
     - Bonus if only one patterned item
@@ -168,7 +168,6 @@ def score_pattern_harmony(top_pattern: str, bottom_pattern: str, shoe_pattern: s
     - Bonus if all solid or mostly solid
     """
     loud_patterns = {"PLAID", "STRIPES", "GEOMETRIC", "FLORAL", "GRAPHIC"}
-    quiet_patterns = {"DOTTED", "SUBTLE", "HERRINGBONE"}
     
     patterns = [top_pattern, bottom_pattern, shoe_pattern]
     loud_count = sum(1 for p in patterns if p in loud_patterns)
@@ -246,7 +245,7 @@ def score_recency(top_last_worn: Optional[datetime],
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     score = 0.0
     
-    for item_name, last_worn in [("top", top_last_worn), ("bottom", bottom_last_worn), ("shoe", shoe_last_worn)]:
+    for last_worn in (top_last_worn, bottom_last_worn, shoe_last_worn):
         if last_worn is None:
             # Never worn → bonus (fresh item)
             score += 5
@@ -276,11 +275,10 @@ def score_outfit(top, bottom, shoes) -> float:
     """
     Compute total outfit score.
     
-    Combines:
-    - Color harmony (0-40 pts)
-    - Pattern harmony (0-40 pts)
-    - Formality alignment (0-20 pts)
-    - Recency variety (0-20 pts)
+    Sum of four component scores, each of which can be negative: color harmony,
+    pattern harmony (-20 to +20), formality alignment (-15 to +10) and recency
+    variety (-60 to +30). Recency is currently always +15 because nothing sets
+    last_worn_at.
     
     Returns:
         float score (higher is better)
@@ -292,20 +290,3 @@ def score_outfit(top, bottom, shoes) -> float:
     
     total = color_score + pattern_score + formality_score + recency_score
     return total
-
-
-# ==============================================================================
-# DEBUG / DETAIL SCORING
-# ==============================================================================
-
-def score_outfit_detailed(top, bottom, shoes) -> Dict[str, float]:
-    """
-    Return detailed breakdown of outfit scoring for debugging.
-    """
-    return {
-        "color_harmony": score_color_harmony(top.color_hex, bottom.color_hex, shoes.color_hex),
-        "pattern_harmony": score_pattern_harmony(top.pattern, bottom.pattern, shoes.pattern),
-        "formality_alignment": score_formality_alignment(top.formality, bottom.formality, shoes.formality),
-        "recency_variety": score_recency(top.last_worn_at, bottom.last_worn_at, shoes.last_worn_at),
-        "total": score_outfit(top, bottom, shoes),
-    }

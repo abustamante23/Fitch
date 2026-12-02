@@ -593,7 +593,7 @@ These are the contract details the Android app relies on. They're also in the FE
 
 ### Requirements for the Android app
 
-- **Base URL:** production is `https://api.fitch.live`. The app currently hard-codes `http://127.0.0.1:8000/` (`ApiClient.java`). Switching it is FE-01 (#19).
+- **Base URL:** production is `https://api.fitch.live`. The app reads it from `BuildConfig.BASE_URL`, set in `app/build.gradle.kts` (default `https://api.fitch.live/`).
 - **Authentication:** send `Authorization: Bearer <token>` on every request except register and login. On `401`, log in again: there's no refresh token.
 - **`image_uri` is a relative URL.** Resolve it against the base URL (`/items/1/image?v=57a508c1` becomes `https://api.fitch.live/items/1/image?v=57a508c1`). Load it **with the bearer token**, for example Glide with an OkHttp client that adds the header. It isn't a device file path, so `BitmapFactory.decodeFile` won't work. Treat it as opaque and use it exactly as returned.
 - **Adding a photo:** `image_uri` is set only by the server; a value sent in `POST /items` or `PUT /items/{item_id}` is ignored. To add a photo to a new item, call `POST /items`, then `POST /items/{item_id}/image` with the returned `id`. If the upload fails, retry only the upload. Editing an item without choosing a new photo needs no image request.

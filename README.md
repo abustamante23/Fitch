@@ -780,14 +780,16 @@ Restores the database and the images **from one backup set**. It's destructive, 
      -U fitch -d fitch < "$RESTORE_FROM/db.dump"
    docker compose exec -T db psql -U fitch -d fitch -Atc 'SELECT version_num FROM alembic_version'   # must match $RESTORE_FROM/REVISION
    ```
-   If this fails, the transaction rolled back and the database is unchanged. Keep the API offline and investigate.
+   If `pg_restore` fails, its single transaction rolled back and the database is unchanged. If `pg_restore` succeeded but the revision doesn't match, the database **has already been restored** from this backup set. Either way, keep the API offline and investigate.
 4. **Restore the images:** extract them into a staging volume first, then replace the live volume's contents:
    ```bash
    bash -euo pipefail <<'EOF'
    cd ~/Fitch
    IMAGE_VOLUME=$(docker inspect --format '{{ range .Mounts }}{{ if eq .Destination "/data/images" }}{{ .Name }}{{ end }}{{ end }}' "$(docker compose ps --all --quiet api)")
    [ -n "$IMAGE_VOLUME" ] || { echo "STOP: cannot find the image volume" >&2; exit 1; }
+   docker volume rm fitch_image_restore > /dev/null 2>&1 || true    # discard any staging volume left by an earlier failed attempt
    docker volume create fitch_image_restore > /dev/null
+   [ -z "$(docker run --rm -v fitch_image_restore:/stage --entrypoint ls postgres:16 -A /stage)" ] || { echo "STOP: the staging volume isn't empty" >&2; exit 1; }
    docker run --rm -v fitch_image_restore:/stage -v "$RESTORE_FROM:/backup:ro" --entrypoint tar postgres:16 \
      --numeric-owner -xzpf /backup/images.tar.gz -C /stage
    docker run --rm -v fitch_image_restore:/stage:ro -v "$IMAGE_VOLUME:/data" --entrypoint sh postgres:16 -euc \

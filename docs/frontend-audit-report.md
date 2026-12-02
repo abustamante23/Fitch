@@ -1,5 +1,7 @@
 # Fitch (Digital Wardrobe): Android Frontend Audit Report
 
+> **Historical snapshot (November 16, 2026).** This report records the Android app as it was at `c6c6fdf` and is kept unchanged as a development record. Many gaps it lists were fixed afterwards. For the current state, see [frontend-final-validation.md](frontend-final-validation.md), the [README](../README.md) and the [API reference](api.md).
+
 **Issue:** #16 — Issue 0: Audit Android Frontend Implementation and Generate Progress Report
 **Audit date:** November 16, 2026
 **Deadline:** December 1, 2026

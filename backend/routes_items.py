@@ -6,8 +6,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from . import images
-from .auth import get_current_user
-from .db import SessionLocal
+from .auth import get_current_user, get_db
 from .models import ClothingItem, Outfit, OutfitItem, User
 from .outfit_engine import generate_outfits
 from .schemas import ClothingItemCreate, ClothingItemRead, GeneratedOutfit, ImageUploadResponse, ItemStatus
@@ -19,14 +18,6 @@ router = APIRouter(prefix="/items", tags=["items"])
 # How many times an image-key swap is retried if another request changed the key between
 # reading and writing it. Only reachable on databases without row locks (SQLite).
 IMAGE_SWAP_ATTEMPTS = 5
-
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
 
 
 def _owned_item_or_404(db: Session, item_id: int, user: User) -> ClothingItem:
